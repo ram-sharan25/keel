@@ -198,3 +198,17 @@ fn a_large_write_to_a_program_that_never_reads_blocks_nothing() {
         .unwrap();
     owner.wait_ended(&id, Duration::from_secs(4));
 }
+
+#[test]
+fn programs_get_the_umask_the_owner_started_with() {
+    for (mask, shown) in [(0o022, "0022"), (0o002, "0002")] {
+        let owner = common::start_with_umask(mask);
+        let out = owner.dir().join("umask.txt");
+        let env = common::shell_env(&[("OUT", out.to_str().unwrap())]);
+        owner.start_cmd(None, &["/bin/sh", "-c", "umask > $OUT"], &owner.dir(), env, SIZE);
+        assert_eq!(wait_for_file(&out, Duration::from_secs(2)).trim(), shown);
+        // The owner's own files stay private whatever the mask.
+        let mode = std::fs::metadata(&owner.paths.state_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+}

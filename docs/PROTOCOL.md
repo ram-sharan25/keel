@@ -62,6 +62,8 @@ Start a program in a new terminal.
 - `env` is the program's whole environment: the owner adds nothing and
   passes nothing of its own. A shell may add its own (`PWD`, `SHLVL`, `_`).
 - Every signal starts at its default disposition, whatever the owner ignores.
+- The program's file creation mask (umask) is the one the owner was started
+  with. The owner runs with 077 for its own files and does not pass that on.
 - `id` is optional; without it the owner mints one (see "Ids and the
   instance id"). The reply always carries the id in use.
 - The program leads its own session with the terminal as its controlling

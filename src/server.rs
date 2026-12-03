@@ -64,8 +64,11 @@ impl Server {
 /// Make the state directory, bind the socket, and serve until the process
 /// is killed.
 pub fn serve(opts: Options) -> io::Result<()> {
+    // The owner's files are private; the programs it starts get the mask the
+    // owner was started with, as they would in any other terminal.
     // SAFETY: umask only sets the process's file creation mask.
-    unsafe { libc::umask(0o077) };
+    let started_with = unsafe { libc::umask(0o077) };
+    crate::pty::set_child_umask(started_with);
     make_private_dir(&opts.paths.state_dir)?;
     make_private_dir(&opts.paths.terminals_dir())?;
     let socket = opts.paths.socket.clone();

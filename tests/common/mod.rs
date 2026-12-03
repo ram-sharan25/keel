@@ -24,6 +24,15 @@ pub fn start() -> Owner {
 
 /// The owner sees only PATH, HOME, TMPDIR and `env`.
 pub fn start_with(env: &[(&str, &str)]) -> Owner {
+    start_full(env, None)
+}
+
+/// An owner started with the file creation mask `mask`.
+pub fn start_with_umask(mask: libc::mode_t) -> Owner {
+    start_full(&[], Some(mask))
+}
+
+fn start_full(env: &[(&str, &str)], umask: Option<libc::mode_t>) -> Owner {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths {
         socket: dir.path().join("keel.sock"),
@@ -44,6 +53,16 @@ pub fn start_with(env: &[(&str, &str)]) -> Owner {
     }
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    if let Some(mask) = umask {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: umask is async-signal-safe and touches nothing else.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
     }
     let mut child = cmd.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

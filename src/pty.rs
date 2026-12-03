@@ -12,6 +12,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,6 +43,18 @@ const MAX_SIGNAL: libc::c_int = 65;
 
 /// Highest descriptor the child closes before exec, whatever the limit says.
 const MAX_CLOSE_FD: libc::c_int = 1 << 16;
+
+/// The file creation mask a child gets before exec; `NO_UMASK` keeps ours.
+static CHILD_UMASK: AtomicU32 = AtomicU32::new(NO_UMASK);
+const NO_UMASK: u32 = u32::MAX;
+
+/// Give every program started from now on `mask` as its file creation
+/// mask, rather than the one this process runs with.  The owner sets its
+/// own mask to 077 for its files and hands programs the mask it started
+/// with.
+pub fn set_child_umask(mask: libc::mode_t) {
+    CHILD_UMASK.store(mask as u32, Ordering::SeqCst);
+}
 
 fn cstring(bytes: &[u8]) -> io::Result<CString> {
     CString::new(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
@@ -88,6 +101,7 @@ pub fn spawn(
     argv.push(std::ptr::null());
     let mut envp: Vec<*const libc::c_char> = envs.iter().map(|e| e.as_ptr()).collect();
     envp.push(std::ptr::null());
+    let umask = CHILD_UMASK.load(Ordering::SeqCst);
     let max_fd = match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
         n if n > 0 => (n as libc::c_int).min(MAX_CLOSE_FD),
         _ => MAX_CLOSE_FD,
@@ -136,6 +150,9 @@ pub fn spawn(
             }
             let empty: libc::sigset_t = std::mem::zeroed();
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            if umask != NO_UMASK {
+                libc::umask(umask as libc::mode_t);
+            }
             if libc::chdir(dir.as_ptr()) != 0 {
                 libc::_exit(127);
             }
