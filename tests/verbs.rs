@@ -363,3 +363,52 @@ fn start_and_resize_refuse_a_relative_cwd_and_a_zero_size() {
     assert_eq!(err.to_string(), "bad size");
     assert_eq!(owner.info(&id).unwrap()["cols"], 80);
 }
+
+/// Poll `list` until `id`'s `cwd` is `want`, for at most `limit`; returns
+/// the last `list` entry either way.
+fn wait_cwd(owner: &common::Owner, id: &str, want: &str, limit: Duration) -> serde_json::Value {
+    let deadline = Instant::now() + limit;
+    loop {
+        let t = owner.info(id).expect("terminal in list");
+        if t["cwd"] == want || Instant::now() >= deadline {
+            return t;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn cwd_follows_the_shell() {
+    let owner = common::start();
+    let dir = tempfile::tempdir().unwrap();
+    let id = owner.start_cmd(
+        None,
+        &["/bin/sh", "-c", "cd /tmp; sleep 30"],
+        dir.path(),
+        common::shell_env(&[]),
+        SIZE,
+    );
+    let t = wait_cwd(&owner, &id, "/private/tmp", Duration::from_secs(1));
+    assert_eq!(t["cwd"], "/private/tmp", "{t}");
+    assert_eq!(t["start_dir"], dir.path().to_str().unwrap());
+}
+
+#[test]
+fn cwd_of_an_ended_terminal_is_its_last() {
+    let owner = common::start();
+    let id = owner.start_shell(None, "cd /tmp; echo x; sleep 0.5; exit 0", SIZE);
+    let t = owner.wait_ended(&id, Duration::from_secs(5));
+    assert_eq!(t["cwd"], "/private/tmp", "{t}");
+}
+
+#[test]
+fn cwd_is_seen_without_output() {
+    let owner = common::start();
+    // Nothing is printed, so only the pump's tick can read the cd before
+    // the program ends; `list` of an ended terminal shows what it read.
+    let id = owner.start_shell(None, "cd /tmp; sleep 1.5", SIZE);
+    let t = wait_cwd(&owner, &id, "/private/tmp", Duration::from_secs(2));
+    assert_eq!(t["cwd"], "/private/tmp", "{t}");
+    let t = owner.wait_ended(&id, Duration::from_secs(5));
+    assert_eq!(t["cwd"], "/private/tmp", "{t}");
+}

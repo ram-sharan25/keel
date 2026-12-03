@@ -10,13 +10,20 @@ use crate::history::{self, History, HistoryFile, Meta};
 use crate::modes::{Event, Scanner};
 use crate::protocol::{self, StartRequest, TerminalInfo};
 use crate::pty::{self, Size};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The pump reads the program's current directory at most this often while
+/// output flows, and once a tick while it is silent.
+const CWD_EVERY: Duration = Duration::from_millis(100);
+const CWD_TICK: Duration = Duration::from_secs(1);
 
 /// How much the pump reads from the pty at once.
 const CHUNK: usize = 64 * 1024;
@@ -91,6 +98,10 @@ pub struct Terminal {
     redraw_pending: Option<Instant>,
     /// The directory the program last announced with OSC 7.
     pub osc7_dir: Option<String>,
+    /// The program's current directory as the pump last read it from the
+    /// kernel, and when; what `list` reports once the program has ended.
+    last_cwd: Option<PathBuf>,
+    cwd_read: Option<Instant>,
     /// The terminal's file and the facts beside it; `None` when it has none
     /// or writing it failed.
     file: Option<HistoryFile>,
@@ -170,6 +181,8 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path) -> io::Result<Sha
         title: None,
         redraw_pending: None,
         osc7_dir: None,
+        last_cwd: None,
+        cwd_read: None,
         file,
         meta,
     }));
@@ -180,10 +193,24 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path) -> io::Result<Sha
     Ok(term)
 }
 
-/// Read the pty until it ends, then reap the program and say so.
+/// Read the pty until it ends, then reap the program and say so.  The
+/// program's current directory is noted with each chunk (at most every
+/// `CWD_EVERY`) and every `CWD_TICK` of silence, so a `cd` that prints
+/// nothing is still seen before the program ends.
 fn pump(term: Shared, mut reader: std::fs::File) {
     let mut buf = vec![0u8; CHUNK];
     loop {
+        let mut fds = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+        let tick = PollTimeout::try_from(CWD_TICK).unwrap_or(PollTimeout::NONE);
+        match poll(&mut fds, tick) {
+            Ok(0) => {
+                term.lock().unwrap().note_cwd(Duration::ZERO);
+                continue;
+            }
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -191,6 +218,7 @@ fn pump(term: Shared, mut reader: std::fs::File) {
                 t.end_redraw();
                 t.broadcast(&protocol::encode(protocol::OUTPUT, &buf[..n]));
                 t.keep(&buf[..n]);
+                t.note_cwd(CWD_EVERY);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // macOS reports the end as a zero read, Linux as EIO.
@@ -204,6 +232,7 @@ fn pump(term: Shared, mut reader: std::fs::File) {
     t.ended_at = Some(now);
     // The file's facts are final before `list` says the program has ended.
     t.meta.ended = Some(epoch_secs(now));
+    t.meta.cwd = t.cwd().to_string_lossy().into_owned();
     t.meta.exit = Some(code);
     if let Some(f) = &t.file {
         if let Err(e) = f.write_meta(&t.meta) {
@@ -483,6 +512,28 @@ impl Terminal {
         }
     }
 
+    /// Read the program's current directory from the kernel, unless it was
+    /// read less than `every` ago.  A failed read keeps the last value.
+    fn note_cwd(&mut self, every: Duration) {
+        if self.ended() || self.cwd_read.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        self.cwd_read = Some(Instant::now());
+        if let Some(dir) = pty::current_dir(self.child.pid) {
+            self.last_cwd = Some(dir);
+        }
+    }
+
+    /// The program's current directory: the kernel's while it runs (the
+    /// last one read once it has ended), else the last OSC 7 path, else the
+    /// directory it started in.
+    pub fn cwd(&self) -> PathBuf {
+        let live = if self.ended() { None } else { pty::current_dir(self.child.pid) };
+        live.or_else(|| self.last_cwd.clone())
+            .or_else(|| self.osc7_dir.as_deref().and_then(osc7_path))
+            .unwrap_or_else(|| self.start_dir.clone())
+    }
+
     pub fn info(&self) -> TerminalInfo {
         let start_dir = self.start_dir.to_string_lossy().into_owned();
         TerminalInfo {
@@ -490,7 +541,7 @@ impl Terminal {
             alive: !self.ended(),
             exit: self.exit,
             cmd: self.cmd.clone(),
-            cwd: start_dir.clone(),
+            cwd: self.cwd().to_string_lossy().into_owned(),
             start_dir,
             pid: self.child.pid.as_raw(),
             cols: self.size.cols,
@@ -501,5 +552,43 @@ impl Terminal {
             kept_bytes: self.history.kept_bytes(),
             file: self.file.as_ref().map(|f| f.path.to_string_lossy().into_owned()),
         }
+    }
+}
+
+/// The path of an OSC 7 `file://host/path` URL, percent-decoded; `None`
+/// when it is not one.
+fn osc7_path(url: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = url.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let raw = path.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = raw.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match (raw[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc7_path_drops_the_host_and_decodes() {
+        assert_eq!(osc7_path("file://mac/Users/me/a%20b"), Some(PathBuf::from("/Users/me/a b")));
+        assert_eq!(osc7_path("file:///tmp"), Some(PathBuf::from("/tmp")));
+        assert_eq!(osc7_path("file://mac"), None);
+        assert_eq!(osc7_path("/tmp"), None);
     }
 }

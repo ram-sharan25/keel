@@ -11,7 +11,7 @@ use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -197,6 +197,36 @@ pub fn hangup_then_kill(pid: Pid) {
     });
 }
 
+/// The current directory of `pid`, from the kernel; `None` when it cannot
+/// be read (the process has ended, or is not ours to inspect).
+pub fn current_dir(pid: Pid) -> Option<PathBuf> {
+    // SAFETY: proc_vnodepathinfo is plain old data; zeroes are a valid value.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `info`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid.as_raw(),
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut info as *mut libc::proc_vnodepathinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // libc splits `vip_path` into 32 rows of 32; it is one MAXPATHLEN buffer.
+    let path = &info.pvi_cdir.vip_path;
+    // SAFETY: `path` is 1024 contiguous c_chars, viewed as bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, 32 * 32) };
+    let len = bytes.iter().position(|&b| b == 0)?;
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(&bytes[..len])))
+}
+
 /// The shell's convention: the code of a normal exit, 128 + the signal for
 /// a program a signal ended, `None` while it has not ended.
 pub fn exit_code(status: WaitStatus) -> Option<i32> {
@@ -251,6 +281,14 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn current_dir_is_the_kernels() {
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(current_dir(nix::unistd::getpid()), Some(here));
+        // No such process.
+        assert_eq!(current_dir(Pid::from_raw(i32::MAX)), None);
     }
 
     /// Everything the child printed, up to the end of the terminal.  macOS

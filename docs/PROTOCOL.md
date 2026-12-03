@@ -91,8 +91,13 @@ Every terminal in the table, alive or ended, oldest first.
 - `alive` is false once the program has ended; `exit` is then its status:
   the exit code, or 128 + the signal that ended it (129 after `SIGHUP`, 137
   after `SIGKILL`). It is `null` while the program runs.
-- `start_dir` is the `cwd` given to `start`, as given. `cwd` is the same
-  until the owner learns the current directory from the program.
+- `start_dir` is the `cwd` given to `start`, as given. `cwd` is the
+  program's current directory as the kernel reports it (so `/tmp` shows as
+  `/private/tmp`); if that cannot be read, the last path the program sent
+  with OSC 7 (`file://host/path`, as `/path`); else `start_dir`. Once the
+  program has ended, `cwd` is the last directory read while it ran: the
+  owner reads it with each burst of output (at most every 100 ms) and once a
+  second while the program is silent.
 - `pid` leads the terminal's process group.
 - An ended terminal stays in the list until `kill` with `forget` removes it.
 
@@ -310,8 +315,8 @@ in `<state-dir>/terminals/`, both mode 0600 (the directory is 0700):
   the same full-screen rule: bytes drawn between `?1049h` and `?1049l` are
   not in it. A reader that finds a frame cut short at the end of the file
   (the owner died mid-write) stops there.
-- `<id>.meta`, one JSON object: `id`, `cmd`, `start_dir`, `cwd` (the same as
-  `start_dir` for now), `started` (epoch seconds), and `ended` and `exit`,
+- `<id>.meta`, one JSON object: `id`, `cmd`, `start_dir`, `cwd` (`start_dir`
+  until the program ends, then the `cwd` `list` reports), `started` (epoch seconds), and `ended` and `exit`,
   which are `null` until the program ends and are final before `list` says
   `alive:false`.
 
