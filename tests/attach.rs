@@ -248,7 +248,9 @@ fn slow_viewer_is_dropped() {
     let mut read = 0usize;
     loop {
         assert!(Instant::now() < deadline, "socket still open after 10 s ({read} bytes read)");
-        slow.stream.get_ref().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // macOS refuses the option once the owner has closed the socket;
+        // the read then ends at once.
+        let _ = slow.stream.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
         match protocol::read_frame(&mut slow.stream) {
             Ok(Some(f)) => read += f.payload.len(),
             Ok(None) | Err(_) => break,
