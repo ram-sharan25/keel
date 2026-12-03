@@ -96,7 +96,17 @@ Bytes for the program, as if typed. `b64` is standard base64 with padding.
     {"op":"write","id":"t1","b64":"bHMK"}
     {"ok":true}
 
-A write to an ended terminal succeeds and does nothing.
+The reply comes as soon as the bytes are queued, without waiting for the
+program to read them. The owner writes each terminal's input to it in the
+order it arrived (from `write` and from viewers' `i` frames alike), as fast
+as the program reads. A program that is not reading (busy, stopped, or in
+raw mode between reads) holds up only its own input: `list`, `kill`, other
+writes and the program's output go on. Up to 16 MiB of input may wait; a
+write that would pass that is refused whole with `"write failed: input
+queue full"`.
+
+A write to an ended terminal succeeds and does nothing, and input still
+queued when the program ends is discarded.
 
 Errors: `"bad base64"`, `"no such terminal"`, `"write failed: <reason>"`.
 
@@ -145,7 +155,8 @@ lock, so the viewer sees every byte the program printed exactly once: no
 byte is missing between the replay and the live output, and none appears in
 both.
 
-From the viewer, `i` is input, written to the program as if typed, and `s`
+From the viewer, `i` is input, queued for the program as `write` queues it
+(see "write"; input past the 16 MiB limit is dropped), and `s`
 asks for a size (see "The size rule"). Other frame types from a viewer are
 ignored. Frames may follow the request line at once, without waiting for
 the reply. When the viewer closes its end, it is detached.
@@ -159,7 +170,8 @@ Each viewer has a queue of frames not yet written to its socket, replay
 included. A viewer that stops reading lets its queue grow; when a frame
 would take it past 16 MiB, the owner drops the viewer and closes its
 connection. A dropped viewer may still read what its socket already holds,
-then sees the end of stream. The program is never slowed by a viewer.
+then sees the end of stream. The program is never slowed by a viewer's
+reading, and a viewer's input never blocks the owner (see "write").
 
 ### The size rule
 

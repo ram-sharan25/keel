@@ -172,3 +172,29 @@ fn unknown_op_is_an_error() {
     let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(v["ok"], false, "{reply}");
 }
+
+/// `call` on its own thread; `None` if no reply came within `limit`.
+fn call_within(owner: &common::Owner, request: Request, limit: Duration) -> Option<std::io::Result<serde_json::Value>> {
+    let client = owner.client();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(client.call(&request));
+    });
+    rx.recv_timeout(limit).ok()
+}
+
+#[test]
+fn a_large_write_to_a_program_that_never_reads_blocks_nothing() {
+    let owner = common::start();
+    let id = owner.start_shell(Some("t-raw"), "stty raw -echo; sleep 30", SIZE);
+    // Let stty put the terminal in raw mode before the paste arrives.
+    std::thread::sleep(Duration::from_millis(300));
+    let paste = Request::Write { id: id.clone(), b64: b64encode(&vec![b'a'; 64 * 1024]) };
+    let wrote = call_within(&owner, paste, Duration::from_secs(1)).expect("write did not answer within 1 s");
+    wrote.unwrap();
+    call_within(&owner, Request::List, Duration::from_secs(1)).expect("list hung behind the write").unwrap();
+    call_within(&owner, Request::Kill { id: id.clone(), forget: false }, Duration::from_secs(1))
+        .expect("kill hung behind the write")
+        .unwrap();
+    owner.wait_ended(&id, Duration::from_secs(4));
+}

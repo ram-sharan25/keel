@@ -2,15 +2,16 @@
 //! output kept so far, and the viewers its output goes to.  A pump thread
 //! per terminal reads the pty and, under the terminal's lock, keeps the
 //! bytes and hands them to every viewer, so a viewer added under the same
-//! lock sees each byte exactly once.
+//! lock sees each byte exactly once.  A feed thread per terminal writes
+//! input to the pty, so a program that is not reading never holds the lock.
 
 use crate::protocol::{self, StartRequest, TerminalInfo};
 use crate::pty::{self, Size};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -21,6 +22,10 @@ const CHUNK: usize = 64 * 1024;
 /// A viewer with more than this many bytes queued and not yet written to
 /// its socket is dropped.
 pub const VIEWER_QUEUE_MAX: usize = 16 * 1024 * 1024;
+
+/// Input waiting for the program, at most this many bytes; a write that
+/// would pass it is refused.
+pub const INPUT_QUEUE_MAX: usize = 16 * 1024 * 1024;
 
 /// Set in a viewer's `queued` when the owner drops it; its writer thread
 /// sees it, stops writing and closes the socket.
@@ -46,6 +51,10 @@ pub struct Terminal {
     pub cmd: Vec<String>,
     pub start_dir: PathBuf,
     child: pty::Child,
+    /// Input for the feed thread, and how many bytes of it it has not
+    /// written yet.
+    input: Sender<Vec<u8>>,
+    input_queued: Arc<AtomicUsize>,
     pub size: Size,
     pub started: SystemTime,
     pub exit: Option<i32>,
@@ -69,11 +78,20 @@ pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
     let size = Size { cols: req.cols, rows: req.rows };
     let child = pty::spawn(&req.cmd, &start_dir, &req.env, size)?;
     let reader = std::fs::File::from(child.master.try_clone()?);
+    let writer = std::fs::File::from(child.master.try_clone()?);
+    let (input, pending) = mpsc::channel();
+    let input_queued = Arc::new(AtomicUsize::new(0));
+    let fed = input_queued.clone();
+    std::thread::Builder::new()
+        .name("feed".into())
+        .spawn(move || feed(writer, pending, fed))?;
     let term = Arc::new(Mutex::new(Terminal {
         id,
         cmd: req.cmd.clone(),
         start_dir,
         child,
+        input,
+        input_queued,
         size,
         started: SystemTime::now(),
         exit: None,
@@ -114,6 +132,19 @@ fn pump(term: Shared, mut reader: std::fs::File) {
     t.exit = Some(code);
     t.ended_at = Some(SystemTime::now());
     t.broadcast(&protocol::encode(protocol::EXIT, code.to_string().as_bytes()));
+}
+
+/// Write input to the pty in order, blocking as long as the program is not
+/// reading, until the terminal is dropped.  After a failed write (the
+/// program has ended) the rest is discarded.
+fn feed(mut pty: std::fs::File, pending: Receiver<Vec<u8>>, queued: Arc<AtomicUsize>) {
+    let mut broken = false;
+    while let Ok(bytes) = pending.recv() {
+        if !broken && pty.write_all(&bytes).is_err() {
+            broken = true;
+        }
+        queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+    }
 }
 
 impl Terminal {
@@ -196,20 +227,20 @@ impl Terminal {
         self.resize(size)
     }
 
-    /// Bytes for the program, as if typed.  Ignored once it has ended.
+    /// Bytes for the program, as if typed: queued for the feed thread, so
+    /// this never waits for the program to read.  Ignored once it has ended;
+    /// refused when the queue would pass `INPUT_QUEUE_MAX`.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.ended() {
+        if self.ended() || bytes.is_empty() {
             return Ok(());
         }
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            match nix::unistd::write(&self.child.master, rest) {
-                Ok(n) => rest = &rest[n..],
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(e) => return Err(e.into()),
-            }
+        if self.input_queued.load(Ordering::SeqCst) + bytes.len() > INPUT_QUEUE_MAX {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "input queue full"));
         }
-        Ok(())
+        self.input_queued.fetch_add(bytes.len(), Ordering::SeqCst);
+        self.input
+            .send(bytes.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "input closed"))
     }
 
     /// Change the terminal's size and tell every viewer.  Nothing happens
