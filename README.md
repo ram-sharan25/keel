@@ -40,9 +40,13 @@ stderr and exit 1; a wrong command line exits 2.
   `id alive|ended(<exit>) <cols>x<rows> viewers=<n> pid=<pid> <cwd> -- <cmd...>`.
 - `start` prints the id. Without `--env` the program gets `PATH`, `HOME`,
   `TERM` and `USER` from the caller; with any `--env` it gets only those.
-  The size defaults to 80x24 and the directory to the current one.
+  The size defaults to 80x24 and the directory to the current one; a
+  relative `--cwd` is taken from the current directory.
 - `write` sends `TEXT` and a newline; `--raw` sends it as is.
 - `kill` ends the program; `--forget` also drops it from the list.
+- `write`, `kill` and `attach` take their flags anywhere before a `--`;
+  after `--` nothing is a flag, so `keel write --raw -- ID --raw` sends the
+  text `--raw`.
 - `attach` prints the kept output and then live output to stdout, and sends
   each line of stdin as input. It exits with the program's exit status when
   the program ends, or when stdin closes. `--replay-only` exits as soon as

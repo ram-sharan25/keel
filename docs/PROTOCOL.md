@@ -76,10 +76,10 @@ Start a program in a new terminal.
   with exit 127.
 
 Errors: `"bad id"` (`id` or `history` is not a valid id, see "Ids and the
-instance id"), `"id in use"` (the
-table already has `id`, alive or ended),
-`"no such directory"` (`cwd` is not a directory), `"empty command"`,
-`"cannot start: <reason>"`.
+instance id"), `"cwd must be absolute"`, `"bad size"` (`cols` or `rows` is
+0), `"id in use"` (the table already has `id`, alive or ended), `"no such
+directory"` (`cwd` is not a directory), `"empty command"`, `"cannot start:
+<reason>"`.
 
 ## list
 
@@ -189,6 +189,7 @@ Several viewers may want different sizes. The terminal takes the size of
 the viewer that typed last:
 
 - A size from the `resize` verb always applies.
+- A size with 0 columns or rows from a viewer is ignored.
 - A size from a viewer applies when nobody has typed yet, when that viewer
   typed last, or when it is the only viewer.
 - Otherwise the size is remembered for that viewer and applied when it next
@@ -209,7 +210,8 @@ gets an `s` frame and the program gets `SIGWINCH`.
 It always applies, whoever typed last (see "The size rule"). Resizing an
 ended terminal succeeds and does nothing.
 
-Errors: `"no such terminal"`, `"resize failed: <reason>"`.
+Errors: `"bad size"` (`cols` or `rows` is 0), `"no such terminal"`,
+`"resize failed: <reason>"`.
 
 ## kill
 
