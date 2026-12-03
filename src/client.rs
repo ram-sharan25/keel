@@ -74,6 +74,12 @@ impl Attached {
         protocol::read_frame(&mut self.stream)
     }
 
+    /// A second handle on the stream, for a thread that sends input while
+    /// this one reads frames.
+    pub fn writer(&self) -> io::Result<UnixStream> {
+        self.stream.try_clone()
+    }
+
     pub fn send_input(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.stream.write_all(&protocol::encode(protocol::INPUT, bytes))
     }

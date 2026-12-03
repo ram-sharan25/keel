@@ -8,6 +8,20 @@ Every verb except `attach` is answered with one line of JSON and the owner
 closes the connection. After `attach` the same connection turns into a binary
 frame stream (see "attach and frames").
 
+A whole session as bytes, `>` from the client and `<` from the owner, with
+`\n` for a newline and frames written as type, length and payload:
+
+    > {"op":"start","id":"t1","cmd":["/bin/cat"],"cwd":"/tmp","cols":80,"rows":24}\n
+    < {"ok":true,"id":"t1"}\n
+    (the connection closes; a new one for each request)
+    > {"op":"attach","id":"t1"}\n
+    < {"ok":true,"id":"t1","alive":true,...}\n
+    < 73 00 00 00 07 "[80,24]"        s: the size now
+    < 72 00 00 00 00                  r: nothing kept, replay done
+    > 69 00 00 00 03 "hi\n"           i: typed input
+    < 6f 00 00 00 08 "hi\r\nhi\r\n"   o: the terminal echoes, then cat prints
+    (the viewer closes its end; the program keeps running)
+
 ## Requests and replies
 
 A request is a JSON object whose `op` is one of `start`, `list`, `write`,
@@ -30,7 +44,9 @@ Replies are one line, always with an `ok` boolean:
 - `start` → `{"ok":true,"id":"t1"}`
 - `list` → `{"ok":true,"instance":"...","terminals":[...]}`; each terminal has
   `id`, `alive`, `exit`, `cmd`, `start_dir`, `cwd`, `pid`, `cols`, `rows`,
-  `viewers`, `title`, `fullscreen`, `kept_bytes`, `file`.
+  `viewers`, `title`, `fullscreen`, `kept_bytes`, `file`. The fields
+  `fullscreen`, `kept_bytes` and `file` are diagnostic: for tests and
+  tooling; an adapter may ignore them.
 - `write`, `resize`, `kill` → `{"ok":true}`
 - `attach` → `{"ok":true, ...terminal info...}` then frames.
 

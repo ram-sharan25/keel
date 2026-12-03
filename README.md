@@ -2,7 +2,16 @@
 
 ## What keel is
 
-Written in Task N.
+keel is a small program that owns terminals. `keel serve` is the owner: it
+starts programs in pseudo-terminals, keeps them running, and holds their
+recent output. A viewer (an editor, a phone app, the `keel` command itself)
+connects to the owner's Unix socket, sees the kept output and then the live
+bytes, and can type into the terminal or resize it. A viewer going away does
+not touch the program; it keeps running until it ends or is killed.
+
+keel does not parse or draw the terminal: it passes raw bytes and leaves
+that to the viewer. The socket speaks a plain protocol, written down in
+[docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## What it keeps on disk
 
@@ -14,7 +23,30 @@ Written in Task N.
 
 ## The CLI
 
-Written in Task N.
+Every command except `serve` finds the owner through `--socket PATH` or the
+`KEEL_SOCKET` environment variable, then the default path under
+`~/Library/Application Support/keel`. Errors print `keel: <message>` on
+stderr and exit 1; a wrong command line exits 2.
+
+    keel list
+    keel start [--id ID] [--cwd DIR] [--size COLSxROWS] [--no-file]
+               [--history OLD-ID] [--env K=V]... -- CMD [ARGS...]
+    keel write [--raw] ID TEXT
+    keel resize ID COLS ROWS
+    keel kill [--forget] ID
+    keel attach [--replay-only] ID
+
+- `list` prints `instance <id>`, then one line per terminal:
+  `id alive|ended(<exit>) <cols>x<rows> viewers=<n> pid=<pid> <cwd> -- <cmd...>`.
+- `start` prints the id. Without `--env` the program gets `PATH`, `HOME`,
+  `TERM` and `USER` from the caller; with any `--env` it gets only those.
+  The size defaults to 80x24 and the directory to the current one.
+- `write` sends `TEXT` and a newline; `--raw` sends it as is.
+- `kill` ends the program; `--forget` also drops it from the list.
+- `attach` prints the kept output and then live output to stdout, and sends
+  each line of stdin as input. It exits with the program's exit status when
+  the program ends, or when stdin closes. `--replay-only` exits as soon as
+  the kept output has been printed, which reads a screen without staying.
 
 ## Caps
 
@@ -22,7 +54,13 @@ Written in Task N.
 
 ## Tests
 
-Written in Task N.
+    cargo test
+
+The suite starts its own owner for each test, on a scratch socket and state
+directory with a scrubbed environment, and kills it afterwards. Nothing
+touches a running owner or the real socket path. `tests/cli.rs` drives the
+`keel` binary itself; the other files in `tests/` speak to the owner through
+`keel::client`.
 
 ## Install (the user's gate)
 
