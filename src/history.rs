@@ -27,6 +27,10 @@ pub const DEFAULT_FILE_CAP: u64 = 8 * 1024 * 1024;
 /// A cut moves forward to just after a newline when one lies this close.
 const LINE_SEEK: usize = 4096;
 
+/// At most this many mode changes are recorded along the tail; past it a
+/// change is folded into the one before (see `History::note_modes`).
+pub const MODE_EVENTS_MAX: usize = 4096;
+
 /// The largest `o` frame of a replay.
 const CHUNK: usize = 64 * 1024;
 
@@ -60,6 +64,12 @@ pub fn file_cap_from_env() -> u64 {
         Some(n) if n > 0 => n,
         _ => DEFAULT_FILE_CAP,
     }
+}
+
+/// `a` and `b` differ, if at all, only in flags that a sequence sets or
+/// clears outright and that do not change how output is drawn.
+fn draws_alike(a: &Modes, b: &Modes) -> bool {
+    a.alt_screen == b.alt_screen && a.autowrap_off == b.autowrap_off && a.kitty == b.kitty
 }
 
 impl History {
@@ -105,6 +115,9 @@ impl History {
         if let Some((_, modes)) = self.mode_events.drain(..before).next_back() {
             self.modes_at_start = modes;
         }
+        if self.mode_events.capacity() > 64 && self.mode_events.len() < self.mode_events.capacity() / 4 {
+            self.mode_events.shrink_to(self.mode_events.len() * 2);
+        }
     }
 
     /// Start from an old terminal's frames: `s` frames set the size, `o`
@@ -149,11 +162,25 @@ impl History {
     }
 
     /// The modes became `modes` here.
+    ///
+    /// When the change from the last recorded state touches only modes
+    /// that set or clear a flag and do not change how output is drawn (the
+    /// alternate screen, autowrap and the kitty stack stay as they were), it
+    /// replaces that state at that state's offset instead of adding one.  A
+    /// cut between the two offsets then starts the replay with the newer
+    /// state, and the sequence that made it, still in the tail, sets the
+    /// same flags again: the viewer ends in the same modes, and the bytes
+    /// between are drawn the same.  So a program that hides and shows the
+    /// cursor on every frame adds nothing.  Past `MODE_EVENTS_MAX` records
+    /// every change is folded this way, at the cost of a replay that may
+    /// draw the bytes near its start under the newer autowrap or screen.
     pub fn note_modes(&mut self, modes: &Modes) {
+        let full = self.mode_events.len() >= MODE_EVENTS_MAX;
         match self.mode_events.last_mut() {
             // Inside full-screen nothing is kept, so a program toggling its
             // cursor on every redraw must not grow this list.
             Some((off, last)) if *off == self.total => *last = modes.clone(),
+            Some((_, last)) if full || draws_alike(last, modes) => *last = modes.clone(),
             _ => self.mode_events.push((self.total, modes.clone())),
         }
     }
@@ -456,6 +483,52 @@ mod tests {
             h.note_modes(&Modes::default());
         }
         assert_eq!(h.mode_events.len(), 1);
+    }
+
+    /// What a viewer's modes are after the replay, by our scanner.
+    fn replayed_modes(h: &History, current: &Modes) -> Modes {
+        let mut scanner = crate::modes::Scanner::new();
+        for f in h.replay_frames(S80, current) {
+            if f.kind == protocol::OUTPUT {
+                scanner.feed(&f.payload, |_, _, _| {});
+            }
+        }
+        scanner.modes().clone()
+    }
+
+    #[test]
+    fn toggling_the_cursor_does_not_grow_the_mode_events() {
+        let mut h = History::new(S80, 64 * 1024);
+        let base = Modes { mouse: [1000, 1006].into(), kitty: vec![1], ..Default::default() };
+        let hidden = Modes { cursor_hidden: true, ..base.clone() };
+        h.append(&base.to_bytes());
+        h.note_modes(&base);
+        for i in 0..100_000 {
+            h.append(b"\x1b[?25l");
+            h.note_modes(&hidden);
+            h.append(format!("frame {i}\n").as_bytes());
+            h.append(b"\x1b[?25h");
+            h.note_modes(&base);
+            h.append(b"x");
+        }
+        assert!(h.mode_events.len() <= 2, "{} mode events", h.mode_events.len());
+        assert_eq!(replayed_modes(&h, &base), base);
+        h.append(b"\x1b[?25l");
+        h.note_modes(&hidden);
+        assert_eq!(replayed_modes(&h, &hidden), hidden);
+    }
+
+    #[test]
+    fn mode_events_are_bounded() {
+        let mut h = History::new(S80, 64 * 1024 * 1024);
+        let off = Modes { autowrap_off: true, ..Default::default() };
+        for _ in 0..100_000 {
+            h.append(b"\x1b[?7lx");
+            h.note_modes(&off);
+            h.append(b"\x1b[?7hx");
+            h.note_modes(&Modes::default());
+        }
+        assert!(h.mode_events.len() <= MODE_EVENTS_MAX, "{} mode events", h.mode_events.len());
     }
 
     #[test]
