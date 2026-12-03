@@ -15,7 +15,22 @@ that to the viewer. The socket speaks a plain protocol, written down in
 
 ## What it keeps on disk
 
-Written in Task N.
+Everything lives under the state directory (default
+`~/Library/Application Support/keel`, or `--state-dir` / `KEEL_STATE_DIR`),
+which is private to you (0700); every file in it is 0600.
+
+For each terminal started without `--no-file`, `terminals/<id>.raw` holds the
+terminal's kept output and sizes as protocol frames (see "Files" in
+[docs/PROTOCOL.md](docs/PROTOCOL.md)), and `terminals/<id>.meta` holds its
+command, directory, start and end times and exit status. Bytes a full-screen
+program draws on the alternate screen are not kept. The `.raw` file is
+capped at `KEEL_FILE_MAX` bytes (default 8 MiB): past that it is rewritten
+from the in-memory tail, which is at most `KEEL_TAIL_MAX` (default 4 MiB).
+
+Anything the terminal printed is in the file, including a password or key
+that was printed. To remove a terminal's file, delete it; to not keep one,
+start the terminal with `--no-file`. The files are not removed when a
+terminal ends.
 
 ## Starting and stopping
 

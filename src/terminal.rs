@@ -6,17 +6,17 @@
 //! lock sees each byte exactly once.  A feed thread per terminal writes
 //! input to the pty, so a program that is not reading never holds the lock.
 
-use crate::history::{self, History};
+use crate::history::{self, History, HistoryFile, Meta};
 use crate::modes::{Event, Scanner};
 use crate::protocol::{self, StartRequest, TerminalInfo};
 use crate::pty::{self, Size};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How much the pump reads from the pty at once.
 const CHUNK: usize = 64 * 1024;
@@ -91,15 +91,55 @@ pub struct Terminal {
     redraw_pending: Option<Instant>,
     /// The directory the program last announced with OSC 7.
     pub osc7_dir: Option<String>,
+    /// The terminal's file and the facts beside it; `None` when it has none
+    /// or writing it failed.
+    file: Option<HistoryFile>,
+    meta: Meta,
+}
+
+fn epoch_secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 pub type Shared = Arc<Mutex<Terminal>>;
 
-/// Spawn `req.cmd` and start the pump thread that reads it.
-pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
+/// Spawn `req.cmd` and start the pump thread that reads it.  Unless
+/// `req.file` is false, its file is made in `files_dir` first, so a start
+/// that cannot make it spawns nothing.
+pub fn start(id: String, req: &StartRequest, files_dir: &Path) -> io::Result<Shared> {
     let start_dir = PathBuf::from(&req.cwd);
     let size = Size { cols: req.cols, rows: req.rows };
-    let child = pty::spawn(&req.cmd, &start_dir, &req.env, size)?;
+    let started = SystemTime::now();
+    let cap = history::cap_from_env();
+    let meta = Meta {
+        id: id.clone(),
+        cmd: req.cmd.clone(),
+        start_dir: req.cwd.clone(),
+        cwd: req.cwd.clone(),
+        started: epoch_secs(started),
+        ended: None,
+        exit: None,
+    };
+    let mut file = None;
+    if req.file {
+        let mut f = HistoryFile::create(files_dir, &id, &meta)?;
+        // A file smaller than twice the tail would be rewritten on every chunk.
+        f.cap = f.cap.max(2 * cap as u64);
+        if let Err(e) = f.append_frame(protocol::SIZE, &protocol::size_payload(size)) {
+            f.remove();
+            return Err(e);
+        }
+        file = Some(f);
+    }
+    let child = match pty::spawn(&req.cmd, &start_dir, &req.env, size) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(f) = &file {
+                f.remove();
+            }
+            return Err(e);
+        }
+    };
     let reader = std::fs::File::from(child.master.try_clone()?);
     let writer = std::fs::File::from(child.master.try_clone()?);
     let (input, pending) = mpsc::channel();
@@ -108,7 +148,6 @@ pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
     std::thread::Builder::new()
         .name("feed".into())
         .spawn(move || feed(writer, pending, fed))?;
-    let cap = history::cap_from_env();
     let term = Arc::new(Mutex::new(Terminal {
         id,
         cmd: req.cmd.clone(),
@@ -117,7 +156,7 @@ pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
         input,
         input_queued,
         size,
-        started: SystemTime::now(),
+        started,
         exit: None,
         ended_at: None,
         viewers: Vec::new(),
@@ -131,6 +170,8 @@ pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
         title: None,
         redraw_pending: None,
         osc7_dir: None,
+        file,
+        meta,
     }));
     let pumped = term.clone();
     std::thread::Builder::new()
@@ -159,8 +200,17 @@ fn pump(term: Shared, mut reader: std::fs::File) {
     let pid = term.lock().unwrap().child.pid;
     let code = pty::reap(pid).unwrap_or(-1);
     let mut t = term.lock().unwrap();
+    let now = SystemTime::now();
+    t.ended_at = Some(now);
+    // The file's facts are final before `list` says the program has ended.
+    t.meta.ended = Some(epoch_secs(now));
+    t.meta.exit = Some(code);
+    if let Some(f) = &t.file {
+        if let Err(e) = f.write_meta(&t.meta) {
+            eprintln!("keel: {}: {e}", f.meta_path.display());
+        }
+    }
     t.exit = Some(code);
-    t.ended_at = Some(SystemTime::now());
     t.broadcast(&protocol::encode(protocol::EXIT, code.to_string().as_bytes()));
 }
 
@@ -217,6 +267,28 @@ impl Terminal {
         self.scanner.modes().alt_screen
     }
 
+    /// Keep `bytes` in the tail and in the file; a file that cannot be
+    /// written is closed (the terminal goes on without it), and one past its
+    /// cap is rewritten from the tail.
+    fn store(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.history.append(bytes);
+        let Some(f) = &mut self.file else { return };
+        let result = f.append_frame(protocol::OUTPUT, bytes).and_then(|()| {
+            if f.len > f.cap {
+                f.rewrite_from(&self.history)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = result {
+            eprintln!("keel: {}: {e}; no longer written", f.path.display());
+            self.file = None;
+        }
+    }
+
     /// Scan a chunk of output and keep it under the full-screen rule.  The
     /// chunk is cut into segments at the start and end of every sequence the
     /// scanner reports, so a sequence that changes the modes is a segment of
@@ -235,20 +307,20 @@ impl Terminal {
             if start == 0 && !held.is_empty() && chunk.first() != Some(&0x1b) {
                 if let Event::Mode(m) = &event {
                     if !m.alt_screen {
-                        self.history.append(&held);
+                        self.store(&held);
                     }
                 }
             }
             held.clear();
             if start > at && !alt {
-                self.history.append(&chunk[at..start]);
+                self.store(&chunk[at..start]);
             }
             let after = match &event {
                 Event::Mode(m) => m.alt_screen,
                 _ => alt,
             };
             if !(alt && after) {
-                self.history.append(&chunk[start.max(at)..end]);
+                self.store(&chunk[start.max(at)..end]);
             }
             match event {
                 Event::Mode(m) => self.history.note_modes(&m),
@@ -263,7 +335,7 @@ impl Terminal {
         }
         let rest = &chunk[at..];
         if !alt {
-            self.history.append(rest);
+            self.store(rest);
         } else if let Some(esc) = rest.iter().rposition(|&b| b == 0x1b) {
             if rest.len() - esc <= HELD_MAX {
                 self.held = rest[esc..].to_vec();
@@ -393,6 +465,12 @@ impl Terminal {
         self.redraw_pending = None;
         self.size = size;
         self.history.note_size(size);
+        if let Some(f) = &mut self.file {
+            if let Err(e) = f.append_frame(protocol::SIZE, &protocol::size_payload(size)) {
+                eprintln!("keel: {}: {e}; no longer written", f.path.display());
+                self.file = None;
+            }
+        }
         self.broadcast(&protocol::encode(protocol::SIZE, &protocol::size_payload(size)));
         Ok(())
     }
@@ -405,7 +483,7 @@ impl Terminal {
         }
     }
 
-    pub fn info(&self, file: Option<String>) -> TerminalInfo {
+    pub fn info(&self) -> TerminalInfo {
         let start_dir = self.start_dir.to_string_lossy().into_owned();
         TerminalInfo {
             id: self.id.clone(),
@@ -421,7 +499,7 @@ impl Terminal {
             title: self.title.clone(),
             fullscreen: self.fullscreen(),
             kept_bytes: self.history.kept_bytes(),
-            file,
+            file: self.file.as_ref().map(|f| f.path.to_string_lossy().into_owned()),
         }
     }
 }

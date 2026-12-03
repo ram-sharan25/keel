@@ -32,7 +32,6 @@ pub struct Server {
     pub instance: String,
     start_secs: u64,
     counter: AtomicU64,
-    #[allow(dead_code)]
     opts: Options,
 }
 
@@ -220,7 +219,7 @@ fn start(server: &Server, req: StartRequest) -> Reply {
             }
         },
     };
-    let term = terminal::start(id.clone(), &req).map_err(|e| format!("cannot start: {e}"))?;
+    let term = terminal::start(id.clone(), &req, &server.opts.paths.terminals_dir()).map_err(|e| format!("cannot start: {e}"))?;
     table.insert(id.clone(), term);
     json_line(&StartReply { ok: true, id })
 }
@@ -231,7 +230,7 @@ fn list(server: &Server) -> Reply {
         .iter()
         .map(|t| {
             let t = t.lock().unwrap();
-            (t.started, t.info(None))
+            (t.started, t.info())
         })
         .collect();
     infos.sort_by_key(|(started, _)| *started);
@@ -278,7 +277,7 @@ fn attach(server: &Server, id: &str, stream: UnixStream, mut reader: BufReader<U
         let _ = (&stream).write_all(protocol::error_line("no such terminal").as_bytes());
         return;
     };
-    let info = term.lock().unwrap().info(None);
+    let info = term.lock().unwrap().info();
     let mut reply = match serde_json::to_value(info) {
         Ok(v) => v,
         Err(_) => return,

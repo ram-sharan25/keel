@@ -296,6 +296,39 @@ A viewer that attaches while the alternate screen is on therefore gets the
 alternate screen with the right modes and no picture: the program draws
 again when it next redraws.
 
+## Files
+
+Unless `start` says `"file":false`, the owner keeps two files per terminal
+in `<state-dir>/terminals/`, both mode 0600 (the directory is 0700):
+
+- `<id>.raw`, created when the terminal starts and never overwritten (a
+  `start` whose id already has a `.raw` fails with `cannot start: File
+  exists`). It holds frames in the encoding of the attach stream, a type
+  byte, a big-endian u32 length and the payload: an `s` frame with the size
+  at the start, then each kept `o` segment and each size change as an `s`
+  frame, in order. It is what the replay would have been with no cap, under
+  the same full-screen rule: bytes drawn between `?1049h` and `?1049l` are
+  not in it. A reader that finds a frame cut short at the end of the file
+  (the owner died mid-write) stops there.
+- `<id>.meta`, one JSON object: `id`, `cmd`, `start_dir`, `cwd` (the same as
+  `start_dir` for now), `started` (epoch seconds), and `ended` and `exit`,
+  which are `null` until the program ends and are final before `list` says
+  `alive:false`.
+
+`list` reports `file` as the path of the `.raw`, or `null` for a terminal
+started with `"file":false`. The files are not removed when the program
+ends or when `kill` forgets it.
+
+The file's cap is `KEEL_FILE_MAX` bytes (default 8388608, 8 MiB; read when
+each terminal starts; a value that is not a positive number gives the
+default), raised to twice the tail cap if that is larger. When an append
+takes the file past the cap, the owner writes the tail's replay frames (as
+an attach would send them, first `s`, then the modes in force, then the
+tail with its size changes) to `<id>.raw.tmp` and renames it over `<id>.raw`.
+So the file holds between one tail and the cap plus one segment, and what
+the owner would replay now is always the end of it. If a write to the file
+fails, the owner logs it, stops writing that terminal's file and carries on.
+
 ## Caps
 
 The kept output is a tail of at most `KEEL_TAIL_MAX` bytes, an environment

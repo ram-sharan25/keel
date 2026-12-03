@@ -7,13 +7,22 @@
 use crate::modes::Modes;
 use crate::protocol::{self, Frame};
 use crate::pty::Size;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 /// The tail kept when `KEEL_TAIL_MAX` is not set.
 pub const DEFAULT_CAP: usize = 4 * 1024 * 1024;
 
 /// The largest tail `KEEL_TAIL_MAX` may ask for.
 pub const MAX_CAP: usize = 256 * 1024 * 1024;
+
+/// The most a terminal's file holds before it is rewritten from the tail,
+/// when `KEEL_FILE_MAX` is not set.
+pub const DEFAULT_FILE_CAP: u64 = 8 * 1024 * 1024;
 
 /// A cut moves forward to just after a newline when one lies this close.
 const LINE_SEEK: usize = 4096;
@@ -42,6 +51,14 @@ pub fn cap_from_env() -> usize {
     match std::env::var("KEEL_TAIL_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(n) if n > 0 => n.min(MAX_CAP),
         _ => DEFAULT_CAP,
+    }
+}
+
+/// `KEEL_FILE_MAX` in bytes; `DEFAULT_FILE_CAP` when unset, not a number or 0.
+pub fn file_cap_from_env() -> u64 {
+    match std::env::var("KEEL_FILE_MAX").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => DEFAULT_FILE_CAP,
     }
 }
 
@@ -169,8 +186,130 @@ impl History {
         self.tail.len() as u64
     }
 
+    /// The size the terminal has now.
+    pub fn current_size(&self) -> Size {
+        self.sizes.last().expect("the size at start").1
+    }
+
     pub fn modes_at_start(&self) -> &Modes {
         &self.modes_at_start
+    }
+}
+
+/// The facts about a terminal kept beside its file, as `<id>.meta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Meta {
+    pub id: String,
+    pub cmd: Vec<String>,
+    pub start_dir: String,
+    pub cwd: String,
+    pub started: u64,
+    pub ended: Option<u64>,
+    pub exit: Option<i32>,
+}
+
+/// A terminal's file: `<id>.raw` holds frames in the protocol's encoding
+/// (`s` for each size, `o` for each kept segment), `<id>.meta` the `Meta`.
+/// Both are created private (0600).
+pub struct HistoryFile {
+    pub path: PathBuf,
+    pub meta_path: PathBuf,
+    /// Bytes in the file now.
+    pub len: u64,
+    /// The file is rewritten from the tail when it grows past this.
+    pub cap: u64,
+    file: File,
+}
+
+fn private_file() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.write(true).mode(0o600);
+    o
+}
+
+/// Create `<dir>/<id>.raw` (it must not exist) and `<dir>/<id>.meta`.  The
+/// cap is `KEEL_FILE_MAX`.
+pub fn create(dir: &Path, id: &str, meta: &Meta) -> io::Result<HistoryFile> {
+    HistoryFile::create(dir, id, meta)
+}
+
+/// The frames in a file, up to a frame the end of the file cuts short (the
+/// owner may have died mid-write).
+pub fn read_frames(path: &Path) -> io::Result<Vec<Frame>> {
+    HistoryFile::read_frames(path)
+}
+
+impl HistoryFile {
+    pub fn create(dir: &Path, id: &str, meta: &Meta) -> io::Result<HistoryFile> {
+        let path = dir.join(format!("{id}.raw"));
+        let meta_path = dir.join(format!("{id}.meta"));
+        let file = private_file().append(true).create_new(true).open(&path)?;
+        let file = HistoryFile { path, meta_path, len: 0, cap: file_cap_from_env(), file };
+        if let Err(e) = file.write_meta(meta) {
+            file.remove();
+            return Err(e);
+        }
+        Ok(file)
+    }
+
+    pub fn read_frames(path: &Path) -> io::Result<Vec<Frame>> {
+        let mut r = BufReader::new(File::open(path)?);
+        let mut frames = Vec::new();
+        loop {
+            match protocol::read_frame(&mut r) {
+                Ok(Some(f)) => frames.push(f),
+                Ok(None) => break,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(frames)
+    }
+
+    pub fn append_frame(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        let frame = protocol::encode(kind, payload);
+        self.file.write_all(&frame)?;
+        self.len += frame.len() as u64;
+        Ok(())
+    }
+
+    /// Replace the file with the frames of `history`'s tail: written to
+    /// `<id>.raw.tmp`, then renamed over `<id>.raw`.
+    pub fn rewrite_from(&mut self, history: &History) -> io::Result<()> {
+        let tmp = self.path.with_extension("raw.tmp");
+        let _ = fs::remove_file(&tmp);
+        let mut out = private_file().create_new(true).open(&tmp)?;
+        let mut len = 0;
+        let frames = history.replay_frames(history.current_size(), &Modes::default());
+        let result = (|| {
+            for f in &frames {
+                let bytes = protocol::encode(f.kind, &f.payload);
+                out.write_all(&bytes)?;
+                len += bytes.len() as u64;
+            }
+            fs::rename(&tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return result;
+        }
+        self.file = private_file().append(true).open(&self.path)?;
+        self.len = len;
+        Ok(())
+    }
+
+    pub fn write_meta(&self, meta: &Meta) -> io::Result<()> {
+        let tmp = self.meta_path.with_extension("meta.tmp");
+        let _ = fs::remove_file(&tmp);
+        let mut out = private_file().create_new(true).open(&tmp)?;
+        out.write_all(&serde_json::to_vec(meta).map_err(io::Error::other)?)?;
+        fs::rename(&tmp, &self.meta_path)
+    }
+
+    /// Delete both files.
+    pub fn remove(&self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.meta_path);
     }
 }
 
