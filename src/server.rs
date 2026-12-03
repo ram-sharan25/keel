@@ -195,6 +195,12 @@ fn start(server: &Server, req: StartRequest) -> Reply {
     if [&req.id, &req.history].iter().any(|id| id.as_deref().is_some_and(|id| !valid_id(id))) {
         return Err("bad id".into());
     }
+    if !Path::new(&req.cwd).is_absolute() {
+        return Err("cwd must be absolute".into());
+    }
+    if req.cols == 0 || req.rows == 0 {
+        return Err("bad size".into());
+    }
     if !Path::new(&req.cwd).is_dir() {
         return Err("no such directory".into());
     }
@@ -255,6 +261,9 @@ fn kill(server: &Server, id: &str, forget: bool) -> Reply {
 }
 
 fn resize(server: &Server, id: &str, size: Size) -> Reply {
+    if size.cols == 0 || size.rows == 0 {
+        return Err("bad size".into());
+    }
     let term = server.find(id).ok_or("no such terminal")?;
     let result = term.lock().unwrap().resize_from(None, size);
     result.map_err(|e| format!("resize failed: {e}"))?;
@@ -298,8 +307,8 @@ fn attach(server: &Server, id: &str, stream: UnixStream, mut reader: BufReader<U
         let _ = match frame.kind {
             protocol::INPUT => t.input(viewer, &frame.payload),
             protocol::SIZE => match protocol::parse_size(&frame.payload) {
-                Some(size) => t.resize_from(Some(viewer), size),
-                None => Ok(()),
+                Some(size) if size.cols > 0 && size.rows > 0 => t.resize_from(Some(viewer), size),
+                _ => Ok(()),
             },
             _ => Ok(()),
         };

@@ -17,7 +17,8 @@ commands:
   kill [--forget] ID
   attach [--replay-only] ID
 
-every command except serve takes --socket P (or KEEL_SOCKET).
+every command except serve takes --socket P (or KEEL_SOCKET).  write, kill
+and attach take their flags anywhere before a --; after it nothing is a flag.
 
 options:
   --version  print the version
@@ -142,10 +143,9 @@ fn start(client: &Client, args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let cwd = match cwd {
-        Some(c) => c,
-        None => std::env::current_dir().map_err(|e| e.to_string())?.to_string_lossy().into_owned(),
-    };
+    // The owner wants an absolute directory; a relative one is ours.
+    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = here.join(cwd.unwrap_or_default()).to_string_lossy().into_owned();
     let reply = call(
         client,
         &Request::Start(StartRequest { id, cmd, cwd, env, cols, rows, file, history }),
@@ -154,9 +154,18 @@ fn start(client: &Client, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `flag` is among the options, and the arguments left.  A flag
+/// counts anywhere before a `--`; everything after `--` is an argument.
+fn take_flag<'a>(args: &'a [String], flag: &str) -> (bool, Vec<&'a String>) {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let present = args[..end].iter().any(|a| a == flag);
+    let after = args.get(end + 1..).unwrap_or_default();
+    let rest = args[..end].iter().filter(|a| *a != flag).chain(after).collect();
+    (present, rest)
+}
+
 fn write(client: &Client, args: &[String]) -> Result<(), String> {
-    let raw = args.iter().any(|a| a == "--raw");
-    let rest: Vec<&String> = args.iter().filter(|a| *a != "--raw").collect();
+    let (raw, rest) = take_flag(args, "--raw");
     let [id, text] = rest[..] else { return Err(usage_error("write takes ID TEXT")) };
     let mut bytes = text.clone().into_bytes();
     if !raw {
@@ -177,8 +186,7 @@ fn resize(client: &Client, args: &[String]) -> Result<(), String> {
 }
 
 fn kill(client: &Client, args: &[String]) -> Result<(), String> {
-    let forget = args.iter().any(|a| a == "--forget");
-    let rest: Vec<&String> = args.iter().filter(|a| *a != "--forget").collect();
+    let (forget, rest) = take_flag(args, "--forget");
     let [id] = rest[..] else { return Err(usage_error("kill takes ID")) };
     call(client, &Request::Kill { id: id.clone(), forget })?;
     Ok(())
@@ -187,8 +195,7 @@ fn kill(client: &Client, args: &[String]) -> Result<(), String> {
 /// Prints output as it comes, forwards stdin lines as input, and returns the
 /// program's exit status when `x` arrives.
 fn attach(client: &Client, args: &[String]) -> Result<i32, String> {
-    let replay_only = args.iter().any(|a| a == "--replay-only");
-    let rest: Vec<&String> = args.iter().filter(|a| *a != "--replay-only").collect();
+    let (replay_only, rest) = take_flag(args, "--replay-only");
     let [id] = rest[..] else { return Err(usage_error("attach takes ID")) };
     let mut attached = client.attach(id).map_err(|e| describe(client, e))?;
     if !replay_only {

@@ -337,3 +337,29 @@ fn serve_refuses_a_socket_path_that_is_not_a_socket() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a socket"), "{out:?}");
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me\n");
 }
+
+#[test]
+fn start_and_resize_refuse_a_relative_cwd_and_a_zero_size() {
+    let owner = common::start();
+    let start = |cwd: &str, cols: u16, rows: u16| {
+        owner.client().call(&Request::Start(keel::protocol::StartRequest {
+            id: None,
+            cmd: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: cwd.to_string(),
+            env: common::shell_env(&[]),
+            cols,
+            rows,
+            file: true,
+            history: None,
+        }))
+    };
+    let dir = owner.dir();
+    let dir = dir.to_str().unwrap();
+    assert_eq!(start(".", 80, 24).unwrap_err().to_string(), "cwd must be absolute");
+    assert_eq!(start(dir, 0, 24).unwrap_err().to_string(), "bad size");
+    assert_eq!(start(dir, 80, 0).unwrap_err().to_string(), "bad size");
+    let id = start(dir, 80, 24).unwrap()["id"].as_str().unwrap().to_string();
+    let err = owner.client().call(&Request::Resize { id: id.clone(), cols: 0, rows: 30 }).unwrap_err();
+    assert_eq!(err.to_string(), "bad size");
+    assert_eq!(owner.info(&id).unwrap()["cols"], 80);
+}
