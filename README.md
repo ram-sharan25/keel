@@ -82,7 +82,21 @@ stderr and exit 1; a wrong command line exits 2.
 
 ## Caps
 
-Written in Task N.
+Two variables set the caps, both read by the owner when it starts:
+
+- `KEEL_TAIL_MAX`: the output kept in memory per terminal, and so the most a
+  new viewer is replayed. Default 4194304 (4 MiB).
+- `KEEL_FILE_MAX`: the size a terminal's `.raw` file may reach before it is
+  rewritten from the tail. Default 8388608 (8 MiB).
+
+`scripts/soak.sh synthetic [MINUTES]` (default 60) floods a terminal with no
+viewer on a test owner, samples the owner's memory and the file size every
+30 s into `soak.csv`, then checks that the replay is at most `KEEL_TAIL_MAX` +
+4096 bytes, the file at most `KEEL_FILE_MAX` + `KEEL_TAIL_MAX`, and the
+owner's memory grew by less than 32 MB since the second sample; it ends with
+`SOAK synthetic: PASS`. `scripts/soak.sh claude [MINUTES]` (default 30) does
+the same with a real `claude` writing an essay, by hand, and saves the replay
+to `claude-replay.bin`.
 
 ## Tests
 
