@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -78,7 +78,14 @@ pub fn serve(opts: Options) -> io::Result<()> {
     if let Some(dir) = socket.parent() {
         fs::create_dir_all(dir)?;
     }
-    if fs::symlink_metadata(&socket).is_ok() {
+    if let Ok(meta) = fs::symlink_metadata(&socket) {
+        // Only a stale socket is removed: a typo'd path must not cost a file.
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", socket.display()),
+            ));
+        }
         if UnixStream::connect(&socket).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,

@@ -305,3 +305,35 @@ fn a_connection_that_sends_nothing_is_closed() {
     read_until_closed(&mut stream, Duration::from_secs(8));
     assert!(start.elapsed() >= Duration::from_secs(4), "{:?}", start.elapsed());
 }
+
+#[test]
+fn serve_refuses_a_socket_path_that_is_not_a_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "keep me\n").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&notes)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve took over {notes:?} and kept running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a socket"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me\n");
+}
