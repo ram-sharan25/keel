@@ -148,6 +148,7 @@ claiming more is detached and its connection closed.
     s [80,24]                                    the size where the kept output starts
     o ...  s [100,30]  o ...                     the kept output, 64 KiB at most each
     r                                            replay done
+    t "my title"                                 only if the program has set a title
     x 0                                          only if the program has already ended
     o ...  s [100,30]  t ...  x 0                live, from here on
 
@@ -159,6 +160,25 @@ live: `o` as the program prints, `s` when the size changes (from any viewer
 or the `resize` verb), `t` when the title changes, and `x` once when the
 program ends. The owner does not close the connection after `x`; the viewer
 does.
+
+After `r` (and before `x`) the owner sends a `t` frame with the current
+title when the program has set one, so a viewer that attaches later still
+learns it; every later title change is broadcast as `t`.
+
+### The redraw
+
+When the program is in full-screen (see "The full-screen rule") at the
+moment a viewer attaches, the owner asks it to repaint: the kept output
+holds only the entry and exit of full-screen, so the screen itself must come
+from the program. A program repaints when its size changes, so the owner sets
+the pty one column narrower (`cols - 1`, nothing is done when `cols` is 1
+or the program has ended), which raises SIGWINCH, and sets the real size back
+as soon as the program prints its next output or after 100 ms, whichever
+comes first (the program reads the size when it handles the signal, so the
+narrow size must outlast the signal). Viewers are not told: no `s` frame is
+sent for the hold, and `list` keeps reporting the real size. The repaint
+arrives as ordinary live `o` frames, after `r`. A shell, which is not in
+full-screen, is not asked.
 
 Replay and joining the live stream happen in one step under the terminal's
 lock, so the viewer sees every byte the program printed exactly once: no

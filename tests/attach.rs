@@ -268,3 +268,108 @@ fn attach_unknown_id_is_an_error() {
     let err = owner.client().attach("nosuch").err().expect("attach to an unknown id fails");
     assert_eq!(err.to_string(), "no such terminal");
 }
+
+/// The repaint program: the Node one when `node` is on the PATH, else the
+/// shell one.  Both print `REDRAWN <cols>` when the size they read changes.
+fn repaint_cmd() -> Vec<String> {
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let node = std::env::var("PATH").unwrap_or_default().split(':').map(|d| format!("{d}/node")).find(|p| std::path::Path::new(p).is_file());
+    match node {
+        Some(node) => vec![node, format!("{dir}/repaint.js")],
+        None => vec!["/bin/sh".to_string(), format!("{dir}/repaint.sh")],
+    }
+}
+
+fn start_repaint(owner: &common::Owner) -> String {
+    let cmd = repaint_cmd();
+    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    owner.start_cmd(None, &cmd, &owner.dir(), common::shell_env(&[]), Size { cols: 80, rows: 24 })
+}
+
+/// Frames after `r`, with the time each arrived, until `limit` has passed.
+fn live_frames(v: &mut Viewer, limit: Duration) -> Vec<(Instant, Frame)> {
+    let deadline = Instant::now() + limit;
+    let (mut seen_r, mut out) = (false, Vec::new());
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return out;
+        }
+        let Some(f) = (match v.stream.get_ref().set_read_timeout(Some(left)) {
+            Ok(()) => match protocol::read_frame(&mut v.stream) {
+                Ok(f) => f,
+                Err(_) => continue,
+            },
+            Err(e) => panic!("{e}"),
+        }) else {
+            return out;
+        };
+        if seen_r {
+            out.push((Instant::now(), f));
+        } else if f.kind == protocol::REPLAYED {
+            seen_r = true;
+        }
+    }
+}
+
+fn texts(frames: &[(Instant, Frame)]) -> String {
+    let bytes: Vec<u8> = frames.iter().filter(|(_, f)| f.kind == protocol::OUTPUT).flat_map(|(_, f)| f.payload.clone()).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[test]
+fn fullscreen_program_is_asked_to_redraw() {
+    let owner = common::start();
+    let id = start_repaint(&owner);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut v = attach(&owner, &id);
+    let frames = live_frames(&mut v, Duration::from_secs(1));
+    let text = texts(&frames);
+    let (a, b) = (text.find("REDRAWN 79"), text.find("REDRAWN 80"));
+    assert!(a.is_some() && b.is_some() && a < b, "wanted REDRAWN 79 then 80, saw {text:?}");
+    assert!(frames.iter().all(|(_, f)| f.kind != protocol::SIZE), "an s frame arrived");
+    assert_eq!(owner.info(&id).unwrap()["cols"], 80);
+}
+
+#[test]
+fn redraw_restores_at_once_on_output() {
+    let owner = common::start();
+    let id = start_repaint(&owner);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut v = attach(&owner, &id);
+    let frames = live_frames(&mut v, Duration::from_secs(1));
+    let when = |needle: &str| {
+        frames
+            .iter()
+            .find(|(_, f)| f.kind == protocol::OUTPUT && String::from_utf8_lossy(&f.payload).contains(needle))
+            .map(|(t, _)| *t)
+            .unwrap_or_else(|| panic!("no {needle:?} in {:?}", texts(&frames)))
+    };
+    let gap = when("REDRAWN 80").duration_since(when("REDRAWN 79"));
+    assert!(gap < Duration::from_millis(50), "restore took {gap:?}, so it waited for the timer");
+}
+
+#[test]
+fn no_redraw_for_a_shell() {
+    let owner = common::start();
+    let id = owner.start_shell(None, "trap 'echo WINCH' WINCH; sleep 5", Size { cols: 80, rows: 24 });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut v = attach(&owner, &id);
+    let text = texts(&live_frames(&mut v, Duration::from_secs(1)));
+    assert!(!text.contains("WINCH"), "{text:?}");
+}
+
+#[test]
+fn title_frame_after_replay() {
+    let owner = common::start();
+    let script = "printf '\\033]2;my title\\007'; sleep 0.6; printf '\\033]2;second\\007'; sleep 5";
+    let id = owner.start_shell(None, script, Size { cols: 80, rows: 24 });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut v = attach(&owner, &id);
+    let titles: Vec<String> = live_frames(&mut v, Duration::from_millis(1200))
+        .into_iter()
+        .filter(|(_, f)| f.kind == protocol::TITLE)
+        .map(|(_, f)| String::from_utf8(f.payload).unwrap())
+        .collect();
+    assert_eq!(titles, ["my title", "second"]);
+}

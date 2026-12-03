@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// How much the pump reads from the pty at once.
 const CHUNK: usize = 64 * 1024;
@@ -25,6 +25,10 @@ const CHUNK: usize = 64 * 1024;
 /// its socket, beyond the kept-output cap, is dropped.  The cap is added so
 /// a viewer attaching to a full tail is not dropped by the first live frame.
 pub const VIEWER_QUEUE_MAX: usize = 16 * 1024 * 1024;
+
+/// How long a narrower size is held to make a full-screen program redraw
+/// (see `Terminal::request_redraw`).
+pub const REDRAW_HOLD: Duration = Duration::from_millis(100);
 
 /// Bytes of a full-screen exit sequence held back when a chunk ends inside
 /// a sequence (see `Terminal::keep`).
@@ -82,6 +86,9 @@ pub struct Terminal {
     /// full-screen, in case they begin the sequence that leaves it.
     held: Vec<u8>,
     pub title: Option<String>,
+    /// When the pty was last made one column narrower to ask for a redraw;
+    /// `Some` means the pty is narrower than `size` until restored.
+    redraw_pending: Option<Instant>,
     /// The directory the program last announced with OSC 7.
     pub osc7_dir: Option<String>,
 }
@@ -122,6 +129,7 @@ pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
         viewer_queue_max: cap + VIEWER_QUEUE_MAX,
         held: Vec::new(),
         title: None,
+        redraw_pending: None,
         osc7_dir: None,
     }));
     let pumped = term.clone();
@@ -139,6 +147,7 @@ fn pump(term: Shared, mut reader: std::fs::File) {
             Ok(0) => break,
             Ok(n) => {
                 let mut t = term.lock().unwrap();
+                t.end_redraw();
                 t.broadcast(&protocol::encode(protocol::OUTPUT, &buf[..n]));
                 t.keep(&buf[..n]);
             }
@@ -169,6 +178,37 @@ fn feed(mut pty: std::fs::File, pending: Receiver<Vec<u8>>, queued: Arc<AtomicUs
 }
 
 impl Terminal {
+    /// Ask a full-screen program to repaint: a program only redraws when its
+    /// size changes, so the pty is held one column narrower, which raises
+    /// SIGWINCH, and put back by the pump before the next output chunk or
+    /// after `REDRAW_HOLD`, whichever is first.  The program must still see
+    /// the narrow size when it handles the signal, hence the hold.  Viewers
+    /// are told nothing and `list` keeps the real size.  Nothing is done
+    /// once the program has ended or when the width is 1.
+    pub fn request_redraw(this: &Shared) {
+        let at = Instant::now();
+        {
+            let mut t = this.lock().unwrap();
+            if t.ended() || t.size.cols <= 1 {
+                return;
+            }
+            let narrow = Size { cols: t.size.cols - 1, rows: t.size.rows };
+            if pty::set_size(std::os::fd::AsFd::as_fd(&t.child.master), narrow).is_err() {
+                return;
+            }
+            t.redraw_pending = Some(at);
+        }
+        let this = this.clone();
+        let _ = std::thread::Builder::new().name("redraw".into()).spawn(move || {
+            std::thread::sleep(REDRAW_HOLD);
+            let mut t = this.lock().unwrap();
+            // A later request owns the hold now; leave it to its own timer.
+            if t.redraw_pending == Some(at) {
+                t.end_redraw();
+            }
+        });
+    }
+
     pub fn ended(&self) -> bool {
         self.exit.is_some()
     }
@@ -235,6 +275,14 @@ impl Terminal {
         }
     }
 
+    /// Put the pty back at the real size if a redraw hold is pending.  The
+    /// size viewers know never changed, so nobody is told.
+    fn end_redraw(&mut self) {
+        if self.redraw_pending.take().is_some() {
+            let _ = pty::set_size(std::os::fd::AsFd::as_fd(&self.child.master), self.size);
+        }
+    }
+
     /// Add a viewer.  The caller holds the lock, so the pump cannot run in
     /// between: the viewer gets the replay (see `History::replay_frames`),
     /// `r` (and `x` if the program has ended), then every live frame, each
@@ -250,6 +298,9 @@ impl Terminal {
             .map(|f| protocol::encode(f.kind, &f.payload))
             .collect();
         frames.push(protocol::encode(protocol::REPLAYED, b""));
+        if let Some(title) = &self.title {
+            frames.push(protocol::encode(protocol::TITLE, title.as_bytes()));
+        }
         if let Some(code) = self.exit {
             frames.push(protocol::encode(protocol::EXIT, code.to_string().as_bytes()));
         }
@@ -339,6 +390,7 @@ impl Terminal {
             return Ok(());
         }
         pty::set_size(std::os::fd::AsFd::as_fd(&self.child.master), size)?;
+        self.redraw_pending = None;
         self.size = size;
         self.history.note_size(size);
         self.broadcast(&protocol::encode(protocol::SIZE, &protocol::size_payload(size)));

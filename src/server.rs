@@ -293,7 +293,13 @@ fn attach(server: &Server, id: &str, stream: UnixStream, mut reader: BufReader<U
     };
     let (tx, rx) = mpsc::channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    let viewer = term.lock().unwrap().attach(tx, queued.clone());
+    let (viewer, fullscreen) = {
+        let mut t = term.lock().unwrap();
+        (t.attach(tx, queued.clone()), t.fullscreen())
+    };
+    if fullscreen {
+        terminal::Terminal::request_redraw(&term);
+    }
     let writer = std::thread::Builder::new()
         .name("viewer".into())
         .spawn(move || write_frames(out, rx, queued));

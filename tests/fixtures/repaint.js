@@ -1,0 +1,1 @@
+process.stdout.write("\x1b[?1049hFIRST\n"); let last = process.stdout.columns; process.stdout.on("resize", () => { if (process.stdout.columns !== last) { last = process.stdout.columns; process.stdout.write("REDRAWN " + last + "\n"); } }); setInterval(() => {}, 1000);
