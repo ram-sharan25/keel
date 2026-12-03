@@ -36,7 +36,18 @@ changes that), and the owner deletes them then, at start and every hour.
 
 ## Starting and stopping
 
-Written in Task N.
+The owner runs under launchd as the job `dev.stillness.keel` (template in
+`launchd/dev.stillness.keel.plist`): it starts at login, and launchd restarts
+it if it dies. Its output goes to `~/Library/Logs/keel.log`. A restart ends
+every terminal, so the owner comes back empty with a new instance id.
+
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.stillness.keel.plist   # start
+    launchctl bootout gui/$(id -u)/dev.stillness.keel                                  # stop
+
+`scripts/test-owner.sh start|stop|kickstart|status [--launchd] [DIR]` runs a
+separate owner on its own socket and state directory for tests; it never
+touches `dev.stillness.keel`. `scripts/ac10-launchd.sh` checks that a
+launchd-run test owner, kickstarted, comes back empty with a new instance.
 
 ## The CLI
 
@@ -85,5 +96,16 @@ touches a running owner or the real socket path. `tests/cli.rs` drives the
 
 ## Install (the user's gate)
 
-Written in Task N.
+Nothing here is run by a task; the user runs it.
 
+    cargo build --release
+    cp target/release/keel /opt/homebrew/bin/keel
+    sed "s|HOME|$HOME|" launchd/dev.stillness.keel.plist > ~/Library/LaunchAgents/dev.stillness.keel.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.stillness.keel.plist
+
+The sed spells out the home directory, which launchd does not expand. The job
+sets no umask: the owner starts every program with the umask it was started
+with, so setting one in the job would change every file made in a terminal.
+
+To upgrade, run `scripts/upgrade.sh`. It lists the terminals the upgrade will
+end, asks y/N, then boots the job out, copies the new binary and boots it in.
