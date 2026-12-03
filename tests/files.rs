@@ -159,8 +159,11 @@ fn replay_bytes(owner: &common::Owner, id: &str) -> Vec<u8> {
 }
 
 /// The reset a seed ends with, spelled out rather than taken from the code.
+/// `ESC 8` also restores the character sets `ESC 7` saved, so G0 is set to
+/// ASCII and shifted in after it: a shell killed in line drawing would
+/// otherwise leave the new shell drawing line graphics.
 fn reset_kept_cursor() -> Vec<u8> {
-    [b"\x1b7".to_vec(), keel::modes::Modes::reset_bytes(), b"\x1b8\x1b[0m\r\n".to_vec()].concat()
+    [b"\x1b7".to_vec(), keel::modes::Modes::reset_bytes(), b"\x1b8\x1b(B\x0f\x1b[0m\r\n".to_vec()].concat()
 }
 
 #[test]

@@ -77,7 +77,10 @@ Start a program in a new terminal.
   alternate screen, the mouse, bracketed paste and the rest), a new line and
   the new size. The reset is wrapped in save and restore cursor (`ESC 7`,
   `ESC 8`), because `CSI r` and `CSI ? 1049 l` move the cursor and a new
-  shell's erase-below would then wipe the old lines. So a viewer replays the
+  shell's erase-below would then wipe the old lines. After `ESC 8`, which
+  also restores the saved character sets and attributes, come `ESC ( B`,
+  `SI` and `CSI 0 m`, so a shell killed in line drawing does not leave the
+  new one drawing line graphics. So a viewer replays the
   old output and the new program starts on the line below it, and the new
   terminal is not full-screen. The seed counts toward the caps like any
   bytes. Once the new terminal is running, the old `.raw` and `.meta` are
