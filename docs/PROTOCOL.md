@@ -208,7 +208,8 @@ Errors: `"no such terminal"`, `"resize failed: <reason>"`.
 ## kill
 
 End the program: `SIGHUP` to its process group now, then `SIGKILL` to the
-group two seconds later if the program has not ended. The reply comes at
+group two seconds later if anything in it is still running, the program
+itself or a job it left behind that ignores `SIGHUP`. The reply comes at
 once; `list` shows the terminal ended when the program has gone.
 
     {"op":"kill","id":"t1"}

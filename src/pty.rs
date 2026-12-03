@@ -184,29 +184,14 @@ pub fn send_signal(pid: Pid, signal: Signal) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `pid` is our child and has not exited, without collecting it, so
-/// whoever reaps it still gets the exit code.
-fn is_running(pid: Pid) -> bool {
-    // SAFETY: waitid only writes the siginfo it is given.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let res = libc::waitid(
-            libc::P_PID,
-            pid.as_raw() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        );
-        res == 0 && info.si_pid == 0
-    }
-}
-
-/// SIGHUP to the group now, SIGKILL to the group after `KILL_GRACE` if the
-/// program is still running then.
+/// SIGHUP to the group now, SIGKILL to the group after `KILL_GRACE` if any
+/// of it is still running then, the leader or not.  The group's number
+/// cannot have been reused while one of its members is alive.
 pub fn hangup_then_kill(pid: Pid) {
     let _ = send_signal(pid, Signal::SIGHUP);
     std::thread::spawn(move || {
         std::thread::sleep(KILL_GRACE);
-        if is_running(pid) {
+        if killpg(pid, None).is_ok() {
             let _ = send_signal(pid, Signal::SIGKILL);
         }
     });
@@ -362,6 +347,36 @@ mod tests {
         hangup_then_kill(child.pid);
         assert_eq!(reap(child.pid).unwrap(), 137);
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn hangup_then_kill_ends_group_members_that_outlive_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(
+            &argv(&["/bin/sh", "-c", "(trap '' HUP; exec sleep 30) & echo $!; sleep 30"]),
+            dir.path(),
+            &env(&[("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        let mut file = std::fs::File::from(child.master.try_clone().unwrap());
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while !line.ends_with(b"\n") {
+            assert_eq!(file.read(&mut byte).unwrap(), 1);
+            line.push(byte[0]);
+        }
+        let member = Pid::from_raw(String::from_utf8(line).unwrap().trim().parse().unwrap());
+        // Let the subshell install its trap before the hangup arrives.
+        std::thread::sleep(Duration::from_millis(300));
+        hangup_then_kill(child.pid);
+        // The leader ends at the hangup; the member ignores it.
+        assert_eq!(reap(child.pid).unwrap(), 129);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while nix::sys::signal::kill(member, None).is_ok() {
+            assert!(Instant::now() < deadline, "{member} still running after the grace period");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
