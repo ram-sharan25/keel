@@ -179,15 +179,17 @@ fn attach_during_cut() {
     let owner = common::start_with(&[("KEEL_TAIL_MAX", "65536")]);
     let file = owner.dir().join("whole.txt");
     let script = format!(
-        "i=0; while [ $i -lt 150000 ]; do i=$((i+1)); echo n$i the quick brown fox; done | tee {}",
+        "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); echo n$i the quick brown fox; done | tee {}",
         file.display()
     );
     let id = owner.start_shell(None, &script, SIZE);
+    // The viewers come once the tail is full, so every attach meets cuts.
+    info_when(&owner, &id, Duration::from_secs(10), |t| t["kept_bytes"].as_u64().unwrap() >= 60000);
     let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
     let started = Instant::now();
     let readers: Vec<_> = (0..20)
         .map(|_| {
-            let at = Duration::from_millis(random_below(&mut seed, 1200));
+            let at = Duration::from_millis(random_below(&mut seed, 800));
             let socket = owner.paths.socket.clone();
             let id = id.clone();
             std::thread::spawn(move || {
@@ -211,6 +213,7 @@ fn attach_during_cut() {
         }
     }
     eprintln!("attach_during_cut: {mid_flood} of 20 viewers attached mid-flood");
+    assert!(mid_flood >= 10, "only {mid_flood} of 20 viewers attached mid-flood");
 }
 
 #[test]
