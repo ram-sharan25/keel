@@ -88,6 +88,47 @@ pub fn error_line(msg: &str) -> String {
     line
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+pub fn b64encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Standard base64 with padding; `None` on anything else.
+pub fn b64decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.as_bytes();
+    if text.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for (q, quad) in text.chunks(4).enumerate() {
+        let last = q == text.len() / 4 - 1;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for (i, &c) in quad[..4 - pad].iter().enumerate() {
+            let v = B64.iter().position(|&b| b == c)? as u32;
+            n |= v << (18 - 6 * i);
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    Some(out)
+}
+
 /// Frame types.  `OUTPUT`, `SIZE`, `TITLE`, `REPLAYED` and `EXIT` go from the
 /// owner to the viewer; `INPUT` and `SIZE` go from the viewer to the owner.
 pub const OUTPUT: u8 = b'o';
@@ -185,5 +226,18 @@ mod tests {
     fn size_payload_round_trip() {
         let s = Size { cols: 100, rows: 30 };
         assert_eq!(parse_size(&size_payload(s)), Some(s));
+    }
+
+    #[test]
+    fn b64_round_trip() {
+        for (plain, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("hello\n", "aGVsbG8K")] {
+            assert_eq!(b64encode(plain.as_bytes()), coded);
+            assert_eq!(b64decode(coded).unwrap(), plain.as_bytes());
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(b64decode(&b64encode(&all)).unwrap(), all);
+        for bad in ["Zg=", "Z===", "Zg==Zg==", "Zm9!", "Zm 9"] {
+            assert_eq!(b64decode(bad), None, "{bad}");
+        }
     }
 }

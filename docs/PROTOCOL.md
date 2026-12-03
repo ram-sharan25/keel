@@ -36,15 +36,53 @@ Replies are one line, always with an `ok` boolean:
 
 ## start
 
-Written in Task N.
+Start a program in a new terminal.
+
+    {"op":"start","id":"t1","cmd":["/bin/zsh","-l"],"cwd":"/Users/me/src","env":{"PATH":"/usr/bin:/bin","TERM":"xterm-256color"},"cols":80,"rows":24}
+    {"ok":true,"id":"t1"}
+
+- `cmd` is the argv. A name without a slash is looked up in `env`'s `PATH`
+  (or `/usr/bin:/bin` when `env` has none), not the owner's.
+- `env` is the program's whole environment: the owner adds nothing and
+  passes nothing of its own. A shell may add its own (`PWD`, `SHLVL`, `_`).
+- Every signal starts at its default disposition, whatever the owner ignores.
+- `id` is optional; without it the owner mints one (see "Ids and the
+  instance id"). The reply always carries the id in use.
+- The program leads its own session with the terminal as its controlling
+  terminal. A program that cannot be executed still starts and ends at once
+  with exit 127.
+
+Errors: `"id in use"` (the table already has `id`, alive or ended),
+`"no such directory"` (`cwd` is not a directory), `"empty command"`,
+`"cannot start: <reason>"`.
 
 ## list
 
-Written in Task N.
+Every terminal in the table, alive or ended, oldest first.
+
+    {"op":"list"}
+    {"ok":true,"instance":"1796277471-26941","terminals":[{"id":"t1","alive":true,"exit":null,"cmd":["/bin/zsh","-l"],"start_dir":"/Users/me/src","cwd":"/Users/me/src","pid":26963,"cols":80,"rows":24,"viewers":0,"title":null,"fullscreen":false,"kept_bytes":1043,"file":null}]}
+
+- `alive` is false once the program has ended; `exit` is then its status:
+  the exit code, or 128 + the signal that ended it (129 after `SIGHUP`, 137
+  after `SIGKILL`). It is `null` while the program runs.
+- `start_dir` is the `cwd` given to `start`, as given. `cwd` is the same
+  until the owner learns the current directory from the program.
+- `pid` leads the terminal's process group.
+- An ended terminal stays in the list until `kill` with `forget` removes it.
+
+`list` has no errors of its own.
 
 ## write
 
-Written in Task N.
+Bytes for the program, as if typed. `b64` is standard base64 with padding.
+
+    {"op":"write","id":"t1","b64":"bHMK"}
+    {"ok":true}
+
+A write to an ended terminal succeeds and does nothing.
+
+Errors: `"bad base64"`, `"no such terminal"`, `"write failed: <reason>"`.
 
 ## attach and frames
 
@@ -73,7 +111,19 @@ Written in Task N.
 
 ## kill
 
-Written in Task N.
+End the program: `SIGHUP` to its process group now, then `SIGKILL` to the
+group two seconds later if the program has not ended. The reply comes at
+once; `list` shows the terminal ended when the program has gone.
+
+    {"op":"kill","id":"t1"}
+    {"op":"kill","id":"t1","forget":true}
+    {"ok":true}
+
+With `forget` the terminal also leaves the table at once, whether it was
+still running or had already ended. An ended terminal is not signalled
+again: its pid may belong to another process by then.
+
+Errors: `"no such terminal"`.
 
 ## The full-screen rule
 
@@ -81,9 +131,22 @@ Written in Task N.
 
 ## Ids and the instance id
 
-Written in Task N.
+A terminal's id is any string the client chose at `start`, or one the
+owner minted: `k<secs>-<n>`, where `<secs>` is when the owner started (Unix
+seconds) and `<n>` counts up from 1. An owner never mints the same id twice,
+even after a terminal is forgotten, and skips a minted id a client already
+chose. Ids are only unique within one owner's table.
+
+`instance` in the `list` reply is `<secs>-<pid>` of the owner process. It is
+the same for every reply of one owner and differs when the owner restarts,
+so a client that sees it change knows the owner restarted empty and that
+every terminal it knew is gone.
 
 ## Errors
+
+A line that is not a request gets `"unknown op"` when `op` is missing or
+names no verb, and `"bad request: <detail>"` when the verb is known but its
+fields are wrong (a missing field, a wrong type, an unknown key).
 
 A failed request gets one line, `{"ok":false,"error":"<message>"}`, and the
 connection closes. The message is for people; clients should test only `ok`.

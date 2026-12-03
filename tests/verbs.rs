@@ -1,0 +1,174 @@
+mod common;
+
+use keel::protocol::{b64encode, Request};
+use keel::pty::Size;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+const SIZE: Size = Size { cols: 80, rows: 24 };
+
+fn wait_for_file(path: &std::path::Path, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            if s.ends_with('\n') {
+                return s;
+            }
+        }
+        assert!(Instant::now() < deadline, "{path:?} not written within {limit:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn start_list_shows_facts() {
+    let owner = common::start();
+    let dir = tempfile::tempdir().unwrap();
+    let id = owner.start_cmd(
+        Some("t-facts"),
+        &["/bin/sh", "-c", "echo ready; sleep 30"],
+        dir.path(),
+        common::shell_env(&[]),
+        SIZE,
+    );
+    assert_eq!(id, "t-facts");
+    let reply = owner.client().call(&Request::List).unwrap();
+    let terms = reply["terminals"].as_array().unwrap();
+    assert_eq!(terms.len(), 1, "{reply}");
+    let t = &terms[0];
+    assert_eq!(t["id"], "t-facts");
+    assert_eq!(t["alive"], true);
+    assert!(t["exit"].is_null());
+    assert_eq!(t["cmd"][0], "/bin/sh");
+    assert_eq!(t["start_dir"], dir.path().to_str().unwrap());
+    assert!(t["pid"].as_i64().unwrap() > 0);
+    assert_eq!(t["cols"], 80);
+    assert_eq!(t["rows"], 24);
+    assert_eq!(t["viewers"], 0);
+    let instance = reply["instance"].as_str().unwrap();
+    assert!(!instance.is_empty());
+    let again = owner.client().call(&Request::List).unwrap();
+    assert_eq!(again["instance"], instance);
+}
+
+#[test]
+fn start_minted_ids_differ_and_never_repeat() {
+    let owner = common::start();
+    let ids: Vec<String> = (0..3).map(|_| owner.start_shell(None, "sleep 30", SIZE)).collect();
+    for id in &ids {
+        assert!(id.starts_with('k'), "{id}");
+    }
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+    owner
+        .client()
+        .call(&Request::Kill { id: ids[1].clone(), forget: true })
+        .unwrap();
+    let fourth = owner.start_shell(None, "sleep 30", SIZE);
+    assert!(!ids.contains(&fourth), "{fourth} repeats {ids:?}");
+}
+
+#[test]
+fn start_id_in_use_is_an_error() {
+    let owner = common::start();
+    owner.start_shell(Some("t-dup"), "sleep 30", SIZE);
+    let mut stream = UnixStream::connect(&owner.paths.socket).unwrap();
+    let line = format!(
+        "{{\"op\":\"start\",\"id\":\"t-dup\",\"cmd\":[\"/bin/sh\"],\"cwd\":{:?},\"cols\":80,\"rows\":24}}\n",
+        owner.dir().to_str().unwrap()
+    );
+    stream.write_all(line.as_bytes()).unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "id in use");
+}
+
+#[test]
+fn env_is_exactly_what_was_passed() {
+    let owner = common::start();
+    let out = owner.dir().join("env.txt");
+    let env = [("OUT", out.to_str().unwrap()), ("PATH", "/bin:/usr/bin")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let id = owner.start_cmd(None, &["/bin/sh", "-c", "env | sort > $OUT"], &owner.dir(), env, SIZE);
+    owner.wait_ended(&id, Duration::from_secs(5));
+    let text = std::fs::read_to_string(&out).unwrap();
+    for line in text.lines() {
+        assert!(
+            ["OUT=", "PATH=", "PWD=", "SHLVL=", "_="].iter().any(|p| line.starts_with(p)),
+            "unexpected variable {line:?} in {text}"
+        );
+    }
+    for p in ["HOME=", "KEEL_", "TMUX=", "USER=", "EMACS_"] {
+        assert!(!text.lines().any(|l| l.starts_with(p)), "{p} leaked: {text}");
+    }
+}
+
+#[test]
+fn write_reaches_the_program() {
+    let owner = common::start();
+    let out = owner.dir().join("x.txt");
+    let env = common::shell_env(&[("OUT", out.to_str().unwrap())]);
+    let id = owner.start_cmd(
+        None,
+        &["/bin/sh", "-c", "read x; echo \"$x\" > $OUT"],
+        &owner.dir(),
+        env,
+        SIZE,
+    );
+    owner
+        .client()
+        .call(&Request::Write { id, b64: b64encode(b"hello\n") })
+        .unwrap();
+    assert_eq!(wait_for_file(&out, Duration::from_secs(2)), "hello\n");
+}
+
+#[test]
+fn kill_ends_and_forget_removes() {
+    let owner = common::start();
+    let id = owner.start_shell(None, "sleep 60", SIZE);
+    owner.client().call(&Request::Kill { id: id.clone(), forget: false }).unwrap();
+    let t = owner.wait_ended(&id, Duration::from_secs(2));
+    assert_eq!(t["exit"], 129, "{t}");
+    owner.client().call(&Request::Kill { id: id.clone(), forget: true }).unwrap();
+    assert!(owner.info(&id).is_none());
+    let err = owner
+        .client()
+        .call(&Request::Kill { id: "nosuch".into(), forget: false })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "no such terminal");
+}
+
+#[test]
+fn kill_reaches_a_program_that_ignores_hup() {
+    let owner = common::start();
+    let id = owner.start_shell(None, "trap '' HUP; sleep 60", SIZE);
+    // Let the shell install its trap before the hangup arrives.
+    std::thread::sleep(Duration::from_millis(300));
+    owner.client().call(&Request::Kill { id: id.clone(), forget: false }).unwrap();
+    let t = owner.wait_ended(&id, Duration::from_secs(4));
+    assert_eq!(t["exit"], 137, "{t}");
+}
+
+#[test]
+fn socket_and_state_are_private() {
+    let owner = common::start();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&owner.paths.socket), 0o600);
+    assert_eq!(mode(&owner.paths.state_dir), 0o700);
+}
+
+#[test]
+fn unknown_op_is_an_error() {
+    let owner = common::start();
+    let mut stream = UnixStream::connect(&owner.paths.socket).unwrap();
+    stream.write_all(b"{\"op\":\"dance\"}\n").unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["ok"], false, "{reply}");
+}
