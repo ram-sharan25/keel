@@ -101,13 +101,77 @@ the payload:
 | `x` exit | owner → viewer | decimal exit status |
 | `i` input | viewer → owner | bytes to write to the terminal |
 
-A viewer sending `s` resizes the terminal. A reader sees a clean end of
-stream (no bytes where a header would start) as the connection closing; a
-header with fewer payload bytes than it claims is an error.
+A reader sees a clean end of stream (no bytes where a header would start)
+as the connection closing; a header with fewer payload bytes than it claims
+is an error.
+
+### The attach sequence
+
+    {"op":"attach","id":"t1"}
+    {"ok":true,"id":"t1","alive":true,...}      the reply: list's facts plus ok
+    s [80,24]                                    the size now
+    o ...  o ...                                 the kept output, 64 KiB at most each
+    r                                            replay done
+    x 0                                          only if the program has already ended
+    o ...  s [100,30]  t ...  x 0                live, from here on
+
+The reply line comes first and carries the same facts as a terminal in
+`list` (its `viewers` does not yet count this viewer). Then the replay: `s`
+with the current size, the kept output as `o` frames, `r`, and `x` with the
+exit status when the program has already ended. After `r` every frame is
+live: `o` as the program prints, `s` when the size changes (from any viewer
+or the `resize` verb), `t` when the title changes, and `x` once when the
+program ends. The owner does not close the connection after `x`; the viewer
+does.
+
+Replay and joining the live stream happen in one step under the terminal's
+lock, so the viewer sees every byte the program printed exactly once: no
+byte is missing between the replay and the live output, and none appears in
+both.
+
+From the viewer, `i` is input, written to the program as if typed, and `s`
+asks for a size (see "The size rule"). Other frame types from a viewer are
+ignored. Frames may follow the request line at once, without waiting for
+the reply. When the viewer closes its end, it is detached.
+
+Attaching to an id not in the table gets the error reply
+`"no such terminal"` and the connection closes.
+
+### The queue limit
+
+Each viewer has a queue of frames not yet written to its socket, replay
+included. A viewer that stops reading lets its queue grow; when a frame
+would take it past 16 MiB, the owner drops the viewer and closes its
+connection. A dropped viewer may still read what its socket already holds,
+then sees the end of stream. The program is never slowed by a viewer.
+
+### The size rule
+
+Several viewers may want different sizes. The terminal takes the size of
+the viewer that typed last:
+
+- A size from the `resize` verb always applies.
+- A size from a viewer applies when nobody has typed yet, when that viewer
+  typed last, or when it is the only viewer.
+- Otherwise the size is remembered for that viewer and applied when it next
+  types (before its input is written), making it the last typist.
+- A viewer that detaches is forgotten, with its remembered size; if it was
+  the last typist, nobody is until someone types.
+
+A size that is the current size changes nothing and sends no `s` frame.
 
 ## resize
 
-Written in Task N.
+Set the terminal's size, as if the user resized it. Every attached viewer
+gets an `s` frame and the program gets `SIGWINCH`.
+
+    {"op":"resize","id":"t1","cols":100,"rows":30}
+    {"ok":true}
+
+It always applies, whoever typed last (see "The size rule"). Resizing an
+ended terminal succeeds and does nothing.
+
+Errors: `"no such terminal"`, `"resize failed: <reason>"`.
 
 ## kill
 

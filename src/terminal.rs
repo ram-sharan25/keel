@@ -9,18 +9,36 @@ use crate::pty::{self, Size};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// How much the pump reads from the pty at once.
+/// How much the pump reads from the pty at once, and the largest `o` frame
+/// of a replay.
 const CHUNK: usize = 64 * 1024;
 
+/// A viewer with more than this many bytes queued and not yet written to
+/// its socket is dropped.
+pub const VIEWER_QUEUE_MAX: usize = 16 * 1024 * 1024;
+
+/// Set in a viewer's `queued` when the owner drops it; its writer thread
+/// sees it, stops writing and closes the socket.
+pub const VIEWER_CLOSED: usize = 1 << (usize::BITS - 1);
+
 /// An attached viewer: frames for it go into `tx`; a writer thread drains
-/// them into its socket.
+/// them into its socket and subtracts each frame's length from `queued`.
 pub struct Viewer {
     pub id: u64,
     pub tx: Sender<Vec<u8>>,
+    pub queued: Arc<AtomicUsize>,
+}
+
+impl Viewer {
+    fn send(&self, frame: Vec<u8>) -> bool {
+        self.queued.fetch_add(frame.len(), Ordering::SeqCst);
+        self.tx.send(frame).is_ok()
+    }
 }
 
 pub struct Terminal {
@@ -33,10 +51,10 @@ pub struct Terminal {
     pub exit: Option<i32>,
     pub ended_at: Option<SystemTime>,
     viewers: Vec<Viewer>,
-    // The size rule between several viewers is Task 5's.
-    #[allow(dead_code)]
+    next_viewer: u64,
+    /// The viewer that typed last; its size wins among several viewers.
     last_typist: Option<u64>,
-    #[allow(dead_code)]
+    /// Sizes other viewers asked for, applied when they next type.
     wanted: BTreeMap<u64, Size>,
     /// Every byte the program printed (a capped tail from Task 8).
     pub kept: Vec<u8>,
@@ -61,6 +79,7 @@ pub fn start(id: String, req: &StartRequest) -> io::Result<Shared> {
         exit: None,
         ended_at: None,
         viewers: Vec::new(),
+        next_viewer: 0,
         last_typist: None,
         wanted: BTreeMap::new(),
         kept: Vec::new(),
@@ -102,9 +121,79 @@ impl Terminal {
         self.exit.is_some()
     }
 
-    /// Hand `frame` to every viewer; a viewer whose writer has gone is dropped.
+    /// Add a viewer.  The caller holds the lock, so the pump cannot run in
+    /// between: the viewer gets `s`, the kept output, `r` (and `x` if the
+    /// program has ended), then every live frame, each byte exactly once.
+    /// `queued` is shared with the writer thread that drains `tx`.
+    pub fn attach(&mut self, tx: Sender<Vec<u8>>, queued: Arc<AtomicUsize>) -> u64 {
+        self.next_viewer += 1;
+        let viewer = Viewer { id: self.next_viewer, tx, queued };
+        let mut frames = vec![protocol::encode(protocol::SIZE, &protocol::size_payload(self.size))];
+        frames.extend(self.kept.chunks(CHUNK).map(|c| protocol::encode(protocol::OUTPUT, c)));
+        frames.push(protocol::encode(protocol::REPLAYED, b""));
+        if let Some(code) = self.exit {
+            frames.push(protocol::encode(protocol::EXIT, code.to_string().as_bytes()));
+        }
+        // A writer cannot have gone yet; if it has, the next broadcast drops it.
+        for frame in frames {
+            viewer.send(frame);
+        }
+        self.viewers.push(viewer);
+        self.next_viewer
+    }
+
+    /// Forget a viewer, its wanted size, and its claim as the last typist.
+    pub fn detach(&mut self, viewer: u64) {
+        self.viewers.retain(|v| v.id != viewer);
+        self.wanted.remove(&viewer);
+        if self.last_typist == Some(viewer) {
+            self.last_typist = None;
+        }
+    }
+
+    /// Hand `frame` to every viewer.  A viewer whose writer has gone, or
+    /// whose queue would pass `VIEWER_QUEUE_MAX`, is dropped: its sender
+    /// goes with it and its writer is told to close the socket.
     fn broadcast(&mut self, frame: &[u8]) {
-        self.viewers.retain(|v| v.tx.send(frame.to_vec()).is_ok());
+        self.viewers.retain(|v| {
+            let queued = v.queued.load(Ordering::SeqCst) & !VIEWER_CLOSED;
+            if queued + frame.len() > VIEWER_QUEUE_MAX {
+                v.queued.fetch_or(VIEWER_CLOSED, Ordering::SeqCst);
+                return false;
+            }
+            v.send(frame.to_vec())
+        });
+    }
+
+    /// Bytes a viewer typed.  That viewer becomes the last typist, and a
+    /// size it asked for while another viewer was typing applies now.
+    pub fn input(&mut self, viewer: u64, bytes: &[u8]) -> io::Result<()> {
+        if !self.viewers.iter().any(|v| v.id == viewer) {
+            return Ok(());
+        }
+        self.last_typist = Some(viewer);
+        if let Some(size) = self.wanted.remove(&viewer) {
+            self.resize(size)?;
+        }
+        self.write(bytes)
+    }
+
+    /// A size from the `resize` verb (`viewer` is `None`) always applies.
+    /// A size from a viewer applies when nobody has typed yet, when that
+    /// viewer typed last, or when it is the only viewer; otherwise it is
+    /// kept until that viewer types.
+    pub fn resize_from(&mut self, viewer: Option<u64>, size: Size) -> io::Result<()> {
+        if let Some(v) = viewer {
+            let applies = self.last_typist.is_none()
+                || self.last_typist == Some(v)
+                || self.viewers.len() == 1;
+            if !applies {
+                self.wanted.insert(v, size);
+                return Ok(());
+            }
+            self.wanted.remove(&v);
+        }
+        self.resize(size)
     }
 
     /// Bytes for the program, as if typed.  Ignored once it has ended.

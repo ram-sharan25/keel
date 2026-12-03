@@ -3,16 +3,19 @@
 
 use crate::paths::Paths;
 use crate::protocol::{self, ListReply, Request, StartReply, StartRequest};
-use crate::terminal::{self, Shared};
+use crate::pty::Size;
+use crate::terminal::{self, Shared, VIEWER_CLOSED};
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct Options {
     pub paths: Paths,
@@ -107,7 +110,8 @@ fn make_private_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, Permissions::from_mode(0o700))
 }
 
-/// Read one request line, answer it, close.
+/// Read one request line, answer it, close; or, for `attach`, serve the
+/// viewer until it goes.
 fn handle(server: Arc<Server>, stream: UnixStream) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -118,6 +122,7 @@ fn handle(server: Arc<Server>, stream: UnixStream) {
         return;
     }
     let reply = match serde_json::from_str::<Request>(&line) {
+        Ok(Request::Attach { id }) => return attach(&server, &id, stream, reader),
         Ok(request) => dispatch(&server, request),
         Err(e) => Err(bad_request(&line, e)),
     };
@@ -150,9 +155,9 @@ fn dispatch(server: &Server, request: Request) -> Reply {
         Request::Start(req) => start(server, req),
         Request::List => list(server),
         Request::Write { id, b64 } => write(server, &id, &b64),
+        Request::Resize { id, cols, rows } => resize(server, &id, Size { cols, rows }),
         Request::Kill { id, forget } => kill(server, &id, forget),
-        // Attach and resize are Task 5's.
-        Request::Attach { .. } | Request::Resize { .. } => Err("unknown op".into()),
+        Request::Attach { .. } => unreachable!("attach is served by handle"),
     }
 }
 
@@ -214,4 +219,87 @@ fn kill(server: &Server, id: &str, forget: bool) -> Reply {
         server.terminals.lock().unwrap().remove(id);
     }
     Ok(protocol::ok_line())
+}
+
+fn resize(server: &Server, id: &str, size: Size) -> Reply {
+    let term = server.find(id).ok_or("no such terminal")?;
+    let result = term.lock().unwrap().resize_from(None, size);
+    result.map_err(|e| format!("resize failed: {e}"))?;
+    Ok(protocol::ok_line())
+}
+
+/// The reply line, then frames: a writer thread sends the viewer's queue to
+/// the socket while this thread reads the viewer's `i` and `s` frames.
+/// `reader` may already hold frames sent right behind the request line.
+fn attach(server: &Server, id: &str, stream: UnixStream, mut reader: BufReader<UnixStream>) {
+    let Some(term) = server.find(id) else {
+        let _ = (&stream).write_all(protocol::error_line("no such terminal").as_bytes());
+        return;
+    };
+    let info = term.lock().unwrap().info(None);
+    let mut reply = match serde_json::to_value(info) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    reply["ok"] = true.into();
+    if (&stream).write_all(format!("{reply}\n").as_bytes()).is_err() {
+        return;
+    }
+    let out = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let (tx, rx) = mpsc::channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let viewer = term.lock().unwrap().attach(tx, queued.clone());
+    let writer = std::thread::Builder::new()
+        .name("viewer".into())
+        .spawn(move || write_frames(out, rx, queued));
+    if writer.is_err() {
+        term.lock().unwrap().detach(viewer);
+        return;
+    }
+    while let Ok(Some(frame)) = protocol::read_frame(&mut reader) {
+        let mut t = term.lock().unwrap();
+        // A failed write or resize is the program's trouble, not the viewer's.
+        let _ = match frame.kind {
+            protocol::INPUT => t.input(viewer, &frame.payload),
+            protocol::SIZE => match protocol::parse_size(&frame.payload) {
+                Some(size) => t.resize_from(Some(viewer), size),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        };
+    }
+    term.lock().unwrap().detach(viewer);
+}
+
+/// Drain a viewer's queue into its socket until the terminal lets go of the
+/// viewer, the socket fails, or the owner drops the viewer for falling too
+/// far behind; then close the socket, which also ends the reading thread.
+fn write_frames(mut stream: UnixStream, rx: Receiver<Vec<u8>>, queued: Arc<AtomicUsize>) {
+    // A viewer that stops reading blocks the write; the timeout lets the
+    // writer look for the closed mark now and then.
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let closed = || queued.load(Ordering::SeqCst) & VIEWER_CLOSED != 0;
+    'frames: while let Ok(frame) = rx.recv() {
+        let mut rest = &frame[..];
+        while !rest.is_empty() {
+            if closed() {
+                break 'frames;
+            }
+            match stream.write(rest) {
+                Ok(0) => break 'frames,
+                Ok(n) => rest = &rest[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break 'frames,
+            }
+        }
+        queued.fetch_sub(frame.len(), Ordering::SeqCst);
+    }
+    let _ = stream.shutdown(Shutdown::Both);
 }
