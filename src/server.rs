@@ -107,8 +107,9 @@ impl Server {
 
     /// Delete the files of every terminal that ended more than the
     /// retention ago (and its table entry), then any `.raw` nothing
-    /// describes that has not been touched for as long.  Never touches a
-    /// terminal that is running.
+    /// describes that has not been touched for as long, then the table entry
+    /// of every terminal, with a file or without, that ended that long ago.
+    /// Never touches a terminal that is running.
     pub fn sweep(&self) {
         let dir = self.opts.paths.terminals_dir();
         let Ok(entries) = fs::read_dir(&dir) else { return };
@@ -152,6 +153,15 @@ impl Server {
                 let _ = fs::remove_file(&path);
             }
         }
+        // A terminal with no file has no `.meta` to be found by.
+        self.terminals.lock().unwrap().retain(|_, term| {
+            let mut t = term.lock().unwrap();
+            let old = t.ended_at.is_some_and(|at| now.duration_since(at).unwrap_or_default() > self.retention);
+            if old {
+                t.forget_files();
+            }
+            !old
+        });
     }
 
     fn alive(&self, id: &str) -> bool {

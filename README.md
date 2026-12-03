@@ -26,6 +26,9 @@ command, directory, start and end times and exit status. Bytes a full-screen
 program draws on the alternate screen are not kept. The `.raw` file is
 capped at `KEEL_FILE_MAX` bytes (default 8 MiB): past that it is rewritten
 from the in-memory tail, which is at most `KEEL_TAIL_MAX` (default 4 MiB).
+When a terminal's program ends, its tail is written to the file and dropped
+from memory; a terminal without a file keeps its tail in memory until it is
+forgotten or 14 days have passed.
 
 Anything the terminal printed is in the file, including a password or key
 that was printed. To remove a terminal's file, delete it; to not keep one,

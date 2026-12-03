@@ -107,6 +107,38 @@ impl Owner {
         client::new(&self.paths.socket)
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The bytes the owner's malloc zones have handed out and not had back,
+    /// in KiB, as `vmmap` reports them.  Unlike the resident size it leaves
+    /// out freed blocks malloc keeps for reuse.
+    pub fn allocated_kib(&self) -> u64 {
+        let out = Command::new("/usr/bin/vmmap").args(["--summary", &self.pid().to_string()]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let kib = |v: &str| -> u64 {
+            let (n, unit) = v.split_at(v.len() - 1);
+            let n: f64 = n.parse().unwrap_or_else(|_| panic!("vmmap size {v:?}"));
+            let scale = match unit {
+                "K" => 1.0,
+                "M" => 1024.0,
+                "G" => 1024.0 * 1024.0,
+                _ => 1.0 / 1024.0,
+            };
+            (n * scale) as u64
+        };
+        let zones: Vec<u64> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("MALLOC ZONE"))
+            .skip(2)
+            .take_while(|l| !l.trim().is_empty() && !l.starts_with('='))
+            .map(|l| kib(l.split_whitespace().nth(6).expect("ALLOCATED column")))
+            .collect();
+        assert!(!zones.is_empty(), "no malloc zones in vmmap output: {text}");
+        zones.iter().sum()
+    }
+
     /// A directory that lives as long as the owner, for programs to run in.
     pub fn dir(&self) -> PathBuf {
         self._dir.path().to_path_buf()

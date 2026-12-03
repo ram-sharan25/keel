@@ -242,3 +242,65 @@ fn ended_files_are_swept() {
     assert_eq!(owner.info(&live).unwrap()["alive"], true);
     owner.client().call(&Request::Kill { id: live, forget: true }).unwrap();
 }
+
+#[test]
+fn ended_terminals_without_a_file_are_swept() {
+    let owner = common::start_with(&[("KEEL_RETENTION_SECS", "2")]);
+    owner
+        .client()
+        .call(&Request::Start(StartRequest {
+            id: Some("nofile".into()),
+            cmd: vec!["/bin/sh".into(), "-c".into(), "echo bye".into()],
+            cwd: owner.dir().to_str().unwrap().into(),
+            env: common::shell_env(&[]),
+            cols: 80,
+            rows: 24,
+            file: false,
+            history: None,
+        }))
+        .unwrap();
+    let live = owner.start_shell(Some("live"), "sleep 60", S80);
+    owner.wait_ended("nofile", Duration::from_secs(5));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(owner.info("nofile").is_none());
+    assert_eq!(owner.info(&live).unwrap()["alive"], true);
+    owner.client().call(&Request::Kill { id: live, forget: true }).unwrap();
+}
+
+#[test]
+fn an_ended_terminal_replays_from_its_file_and_frees_its_tail() {
+    let owner = common::start();
+    // A size change and a mode along the tail, then a pause to replay it live.
+    let script = "printf '\\033[?2004hone\\n'; sleep 0.5; printf 'two\\n'; sleep 1";
+    let id = owner.start_shell(None, script, S80);
+    std::thread::sleep(Duration::from_millis(200));
+    owner.client().call(&Request::Resize { id: id.clone(), cols: 100, rows: 30 }).unwrap();
+    wait_kept(&owner, &id, 15);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let live = loop {
+        let mut a = owner.client().attach(&id).unwrap();
+        let (bytes, sizes) = a.collect_until_replayed().unwrap();
+        if bytes.ends_with(b"two\r\n") {
+            break (bytes, sizes);
+        }
+        assert!(Instant::now() < deadline, "no two");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let kept = owner.wait_ended(&id, Duration::from_secs(5))["kept_bytes"].clone();
+    let mut a = owner.client().attach(&id).unwrap();
+    assert_eq!(a.collect_until_replayed().unwrap(), live);
+    assert_eq!(owner.info(&id).unwrap()["kept_bytes"], kept);
+
+    // Twelve terminals of 4 MiB each, ended: their tails are not held.
+    let ids: Vec<String> = (0..12)
+        .map(|_| owner.start_shell(None, "head -c 4400000 /dev/zero | tr '\\0' x | fold -w 100", S80))
+        .collect();
+    for id in &ids {
+        owner.wait_ended(id, Duration::from_secs(30));
+    }
+    let held = owner.allocated_kib();
+    eprintln!("twelve ended 4 MiB terminals: owner holds {held} KiB");
+    assert!(held < 8 * 1024, "owner holds {held} KiB");
+    let replay = replay_bytes(&owner, &ids[0]);
+    assert!(replay.len() > 4_000_000 && replay.ends_with(b"xxxx"), "{}", replay.len());
+}

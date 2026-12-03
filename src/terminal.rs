@@ -87,8 +87,11 @@ pub struct Terminal {
     last_typist: Option<u64>,
     /// Sizes other viewers asked for, applied when they next type.
     wanted: BTreeMap<u64, Size>,
-    /// The output kept for viewers that attach later.
+    /// The output kept for viewers that attach later.  Once the program has
+    /// ended and the tail is in the file, this is empty and
+    /// `tail_in_file` holds how much the tail was.
     history: History,
+    tail_in_file: Option<u64>,
     scanner: Scanner,
     /// A viewer is dropped past this many queued bytes: the cap plus
     /// `VIEWER_QUEUE_MAX`.
@@ -202,6 +205,7 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path, seed: Option<&[Fr
         last_typist: None,
         wanted: BTreeMap::new(),
         history: seeded.unwrap_or_else(|| History::new(size, cap)),
+        tail_in_file: None,
         scanner: Scanner::new(),
         viewer_queue_max: cap + VIEWER_QUEUE_MAX,
         held: Vec::new(),
@@ -274,6 +278,7 @@ fn pump(term: Shared, mut reader: std::fs::File) {
         }
     }
     t.exit = Some(code);
+    t.park_tail();
     t.let_go();
     t.broadcast(&protocol::encode(protocol::EXIT, code.to_string().as_bytes()));
 }
@@ -430,12 +435,11 @@ impl Terminal {
     pub fn attach(&mut self, tx: Sender<Vec<u8>>, queued: Arc<AtomicUsize>) -> u64 {
         self.next_viewer += 1;
         let viewer = Viewer { id: self.next_viewer, tx, queued };
-        let mut frames: Vec<Vec<u8>> = self
-            .history
-            .replay_frames(self.size, self.scanner.modes())
-            .iter()
-            .map(|f| protocol::encode(f.kind, &f.payload))
-            .collect();
+        let replay = match self.tail_in_file {
+            Some(_) => self.replay_from_file(),
+            None => self.history.replay_frames(self.size, self.scanner.modes()),
+        };
+        let mut frames: Vec<Vec<u8>> = replay.iter().map(|f| protocol::encode(f.kind, &f.payload)).collect();
         frames.push(protocol::encode(protocol::REPLAYED, b""));
         if let Some(title) = &self.title {
             frames.push(protocol::encode(protocol::TITLE, title.as_bytes()));
@@ -573,6 +577,40 @@ impl Terminal {
             .unwrap_or_else(|| self.start_dir.clone())
     }
 
+    /// Once the program has ended nothing is added to the tail, so the file
+    /// is rewritten to hold exactly the tail's replay and the tail is let go;
+    /// a viewer is replayed from the file.  Without a file, or when the
+    /// rewrite fails, the tail stays in memory.
+    fn park_tail(&mut self) {
+        let Some(f) = &mut self.file else { return };
+        if let Err(e) = f.rewrite_from(&self.history) {
+            eprintln!("keel: {}: {e}; the tail stays in memory", f.path.display());
+            return;
+        }
+        self.tail_in_file = Some(self.history.kept_bytes());
+        self.history = History::new(self.size, self.history.cap());
+    }
+
+    /// The replay of a parked tail: the file's frames, then, as
+    /// `History::replay_frames` does, the modes in full-screen.  A file that
+    /// cannot be read replays as the size alone.
+    fn replay_from_file(&self) -> Vec<Frame> {
+        let size = Frame { kind: protocol::SIZE, payload: protocol::size_payload(self.size) };
+        let mut frames = match self.file.as_ref().map(|f| HistoryFile::read_frames(&f.path)) {
+            Some(Ok(frames)) if !frames.is_empty() => frames,
+            Some(Err(e)) => {
+                eprintln!("keel: {}: {e}", self.id);
+                vec![size]
+            }
+            _ => vec![size],
+        };
+        let modes = self.scanner.modes();
+        if modes.alt_screen {
+            frames.push(Frame { kind: protocol::OUTPUT, payload: modes.to_bytes() });
+        }
+        frames
+    }
+
     /// Close what only a running program needs: the pty, the feed thread
     /// (its sender goes, so it ends and closes its copy of the pty) and the
     /// open `.raw`.
@@ -608,7 +646,7 @@ impl Terminal {
             viewers: self.viewers.len(),
             title: self.title.clone(),
             fullscreen: self.fullscreen(),
-            kept_bytes: self.history.kept_bytes(),
+            kept_bytes: self.tail_in_file.unwrap_or_else(|| self.history.kept_bytes()),
             file: self.file.as_ref().map(|f| f.path.to_string_lossy().into_owned()),
         }
     }

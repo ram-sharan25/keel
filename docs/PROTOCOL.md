@@ -351,6 +351,13 @@ So the file holds between one tail and the cap plus one segment, and what
 the owner would replay now is always the end of it. If a write to the file
 fails, the owner logs it, stops writing that terminal's file and carries on.
 
+When the program ends, the owner rewrites the file once more from the tail,
+so it holds exactly the replay, and lets go of the tail in memory; a viewer
+that attaches to the ended terminal is replayed from the file (the same
+frames it would have had from memory). If that rewrite fails, the tail stays
+in memory. A terminal with no file keeps its tail in memory until it is
+forgotten or swept.
+
 ## Retention
 
 A sweep runs when the owner starts and every hour. It deletes the `.raw`
@@ -359,7 +366,9 @@ retention ago, and takes that terminal out of the table, so `list` no
 longer shows it. A terminal that is running is never swept. A `.raw` whose
 `.meta` is missing, or whose `.meta` has no end (an owner died with it) and
 that no running terminal owns, goes when its last change is older than the
-retention. The retention is 14 days: `serve --retention-days N` sets it,
+retention. A terminal started with `"file":false` has no `.meta`; it leaves
+the table, and its tail leaves memory, when it ended more than the retention
+ago. The retention is 14 days: `serve --retention-days N` sets it,
 `KEEL_RETENTION_DAYS` overrides the flag, and `KEEL_RETENTION_SECS` (for
 tests) overrides both and makes the sweep run every half retention, at
 least every second.
