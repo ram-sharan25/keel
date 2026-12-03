@@ -130,3 +130,115 @@ fn fullscreen_bytes_are_not_in_the_file() {
         "one\r\ntwo\r\n\x1b[?1049h\x1b[?1049lthree\r\n"
     );
 }
+
+fn start_with_history(owner: &common::Owner, id: &str, old: &str, script: &str) -> Result<serde_json::Value, String> {
+    owner.client().call(&Request::Start(StartRequest {
+        id: Some(id.into()),
+        cmd: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        cwd: owner.dir().to_str().unwrap().into(),
+        env: common::shell_env(&[]),
+        cols: 80,
+        rows: 24,
+        file: true,
+        history: Some(old.into()),
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn replay_bytes(owner: &common::Owner, id: &str) -> Vec<u8> {
+    let mut a = owner.client().attach(id).unwrap();
+    let mut bytes = Vec::new();
+    loop {
+        let f = a.next_frame().unwrap().expect("stream ended before r");
+        match f.kind {
+            protocol::REPLAYED => return bytes,
+            protocol::OUTPUT => bytes.extend(f.payload),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn history_seeds_a_new_terminal_after_a_reset() {
+    let owner = common::start();
+    let a = owner.start_shell(Some("a"), "printf 'old line\\n\\033[?1049hjunk'; sleep 30", S80);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.info(&a).unwrap()["fullscreen"] != true {
+        assert!(Instant::now() < deadline, "never full-screen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    owner.client().call(&Request::Kill { id: a.clone(), forget: false }).unwrap();
+    let ended = owner.wait_ended(&a, Duration::from_secs(10));
+    assert_eq!(ended["exit"], 129);
+    assert!(raw_path(&owner, &a).exists());
+
+    start_with_history(&owner, "b", &a, "echo new line; sleep 30").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let want = [b"old line\r\n\x1b[?1049h".to_vec(), keel::modes::Modes::reset_bytes(), b"new line\r\n".to_vec()].concat();
+    let got = loop {
+        let got = replay_bytes(&owner, "b");
+        if got.ends_with(b"new line\r\n") || Instant::now() > deadline {
+            break got;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(&want));
+    assert_eq!(owner.info("b").unwrap()["fullscreen"], false);
+    assert!(!raw_path(&owner, &a).exists());
+    assert!(!owner.paths.terminals_dir().join("a.meta").exists());
+    assert!(owner.info(&a).is_none());
+    // The seed is in the new file too.
+    let file = output(&read_frames(&raw_path(&owner, "b")).unwrap());
+    assert!(file.starts_with(b"old line\r\n\x1b[?1049h"));
+    owner.client().call(&Request::Kill { id: "b".into(), forget: true }).unwrap();
+}
+
+#[test]
+fn history_without_a_file_is_an_error() {
+    let owner = common::start();
+    assert_eq!(start_with_history(&owner, "b", "nope", "true").unwrap_err(), "no history for nope");
+    assert!(owner.info("b").is_none());
+}
+
+#[test]
+fn history_of_a_running_terminal_is_refused() {
+    let owner = common::start();
+    let a = owner.start_shell(Some("a"), "echo x; sleep 30", S80);
+    assert!(start_with_history(&owner, "b", &a, "true").unwrap_err().contains("still running"));
+    assert!(raw_path(&owner, &a).exists());
+    owner.client().call(&Request::Kill { id: a, forget: true }).unwrap();
+}
+
+#[test]
+fn forget_removes_the_file() {
+    let owner = common::start();
+    let id = owner.start_shell(None, "echo hi; sleep 30", S80);
+    wait_kept(&owner, &id, 1);
+    assert!(raw_path(&owner, &id).exists());
+    owner.client().call(&Request::Kill { id: id.clone(), forget: true }).unwrap();
+    assert!(owner.info(&id).is_none());
+    // The program ends after the kill; its end must not bring .meta back.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!raw_path(&owner, &id).exists());
+    assert!(!owner.paths.terminals_dir().join(format!("{id}.meta")).exists());
+}
+
+#[test]
+fn ended_files_are_swept() {
+    let owner = common::start_with(&[("KEEL_RETENTION_SECS", "2")]);
+    let gone = owner.start_shell(Some("gone"), "echo bye", S80);
+    let live = owner.start_shell(Some("live"), "echo hi; sleep 60", S80);
+    owner.wait_ended(&gone, Duration::from_secs(5));
+    assert!(raw_path(&owner, &gone).exists());
+    // A .raw with no .meta, older than the retention, goes too.
+    let orphan = owner.paths.terminals_dir().join("orphan.raw");
+    std::fs::write(&orphan, b"").unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!raw_path(&owner, &gone).exists());
+    assert!(!owner.paths.terminals_dir().join("gone.meta").exists());
+    assert!(owner.info(&gone).is_none());
+    assert!(!orphan.exists());
+    assert!(raw_path(&owner, &live).exists());
+    assert_eq!(owner.info(&live).unwrap()["alive"], true);
+    owner.client().call(&Request::Kill { id: live, forget: true }).unwrap();
+}

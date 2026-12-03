@@ -107,6 +107,27 @@ impl History {
         }
     }
 
+    /// Start from an old terminal's frames: `s` frames set the size, `o`
+    /// frames are kept (the cap applies as to any bytes).  Then the reset
+    /// that leaves anything the old program left on, and the size the new
+    /// terminal starts with.  The scanner does not see the old bytes, so the
+    /// modes at the start stay empty.
+    pub fn seed(&mut self, frames: &[Frame], size: Size) {
+        for f in frames {
+            match f.kind {
+                protocol::SIZE => {
+                    if let Some(s) = protocol::parse_size(&f.payload) {
+                        self.note_size(s);
+                    }
+                }
+                protocol::OUTPUT => self.append(&f.payload),
+                _ => {}
+            }
+        }
+        self.append(&Modes::reset_bytes());
+        self.note_size(size);
+    }
+
     /// The terminal took `size` here.
     pub fn note_size(&mut self, size: Size) {
         let (off, last) = *self.sizes.last().expect("the size at start");

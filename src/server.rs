@@ -2,6 +2,7 @@
 //! terminals.  See `docs/PROTOCOL.md`.
 
 use crate::paths::Paths;
+use crate::history::{HistoryFile, Meta};
 use crate::protocol::{self, ListReply, Request, StartReply, StartRequest};
 use crate::pty::Size;
 use crate::terminal::{self, Shared, VIEWER_CLOSED};
@@ -20,6 +21,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long a new connection has to send its request line.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `KEEL_RETENTION_SECS` (tests), else `KEEL_RETENTION_DAYS`, else the flag.
+fn retention(opts: &Options) -> Duration {
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    match (env("KEEL_RETENTION_SECS"), env("KEEL_RETENTION_DAYS")) {
+        (Some(secs), _) => Duration::from_secs(secs),
+        (None, Some(days)) => Duration::from_secs(days.saturating_mul(86400)),
+        _ => Duration::from_secs(opts.retention_days.saturating_mul(86400)),
+    }
+}
+
 pub struct Options {
     pub paths: Paths,
     pub retention_days: u64,
@@ -31,6 +42,8 @@ pub struct Server {
     /// that restarted empty from the one it knew.
     pub instance: String,
     start_secs: u64,
+    /// How long an ended terminal's files are kept.
+    retention: Duration,
     counter: AtomicU64,
     opts: Options,
 }
@@ -45,6 +58,7 @@ impl Server {
             terminals: Mutex::new(BTreeMap::new()),
             instance: format!("{}-{}", start_secs, std::process::id()),
             start_secs,
+            retention: retention(&opts),
             counter: AtomicU64::new(0),
             opts,
         }
@@ -56,6 +70,59 @@ impl Server {
     fn mint_id(&self) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
         format!("k{}-{}", self.start_secs, n)
+    }
+
+    /// Delete the files of every terminal that ended more than the
+    /// retention ago (and its table entry), then any `.raw` nothing
+    /// describes that has not been touched for as long.  Never touches a
+    /// terminal that is running.
+    pub fn sweep(&self) {
+        let dir = self.opts.paths.terminals_dir();
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        let now = SystemTime::now();
+        let age = |secs: u64| now.duration_since(UNIX_EPOCH + Duration::from_secs(secs)).unwrap_or_default();
+        let mtime_age = |p: &Path| {
+            fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default()
+        };
+        let remove = |id: &str| {
+            let _ = fs::remove_file(dir.join(format!("{id}.raw")));
+            let _ = fs::remove_file(dir.join(format!("{id}.meta")));
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let (Some(stem), Some(ext)) = (path.file_stem().and_then(|s| s.to_str()), path.extension()) else {
+                continue;
+            };
+            let id = stem.to_string();
+            if ext == "meta" {
+                let meta = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok());
+                let old = match meta.and_then(|m| m.ended) {
+                    Some(ended) => age(ended) > self.retention,
+                    // An owner that died took the end with it: judge by the file.
+                    None => !self.alive(&id) && mtime_age(&dir.join(format!("{id}.raw"))) > self.retention,
+                };
+                if !old {
+                    continue;
+                }
+                let mut table = self.terminals.lock().unwrap();
+                if let Some(term) = table.get(&id).cloned() {
+                    let mut t = term.lock().unwrap();
+                    if !t.ended() {
+                        continue;
+                    }
+                    t.forget_files();
+                    drop(t);
+                    table.remove(&id);
+                }
+                remove(&id);
+            } else if ext == "raw" && !dir.join(format!("{id}.meta")).exists() && mtime_age(&path) > self.retention {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn alive(&self, id: &str) -> bool {
+        self.find(id).is_some_and(|t| !t.lock().unwrap().ended())
     }
 
     fn find(&self, id: &str) -> Option<Shared> {
@@ -97,6 +164,17 @@ pub fn serve(opts: Options) -> io::Result<()> {
     fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
     eprintln!("keel: listening on {}", socket.display());
     let server = Arc::new(Server::new(opts));
+    // Hourly; when a test shortens the retention, twice per retention.
+    let every = if std::env::var("KEEL_RETENTION_SECS").is_ok() {
+        (server.retention / 2).max(Duration::from_secs(1))
+    } else {
+        Duration::from_secs(3600)
+    };
+    let sweeper = server.clone();
+    std::thread::Builder::new().name("sweep".into()).spawn(move || loop {
+        sweeper.sweep();
+        std::thread::sleep(every);
+    })?;
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -206,6 +284,16 @@ fn start(server: &Server, req: StartRequest) -> Reply {
     if req.cmd.is_empty() {
         return Err("empty command".into());
     }
+    let seed = match &req.history {
+        Some(old) => {
+            let path = server.opts.paths.terminals_dir().join(format!("{old}.raw"));
+            if !path.is_file() {
+                return Err(format!("no history for {old}"));
+            }
+            Some(HistoryFile::read_frames(&path).map_err(|e| format!("no history for {old}: {e}"))?)
+        }
+        None => None,
+    };
     // The table stays locked from the id check to the insert, so two starts
     // with one id cannot both win.
     let mut table = server.terminals.lock().unwrap();
@@ -219,8 +307,29 @@ fn start(server: &Server, req: StartRequest) -> Reply {
             }
         },
     };
-    let term = terminal::start(id.clone(), &req, &server.opts.paths.terminals_dir()).map_err(|e| format!("cannot start: {e}"))?;
+    if let Some(old) = &req.history {
+        // A running terminal's file is still being written.
+        if let Some(t) = table.get(old) {
+            if !t.lock().unwrap().ended() {
+                return Err(format!("history terminal {old} is still running"));
+            }
+        }
+        if *old == id {
+            return Err("history is the new id".into());
+        }
+    }
+    let term = terminal::start(id.clone(), &req, &server.opts.paths.terminals_dir(), seed.as_deref())
+        .map_err(|e| format!("cannot start: {e}"))?;
     table.insert(id.clone(), term);
+    // The old terminal's output now lives in the new one.
+    if let Some(old) = &req.history {
+        if let Some(t) = table.remove(old) {
+            t.lock().unwrap().forget_files();
+        }
+        let dir = server.opts.paths.terminals_dir();
+        let _ = fs::remove_file(dir.join(format!("{old}.raw")));
+        let _ = fs::remove_file(dir.join(format!("{old}.meta")));
+    }
     json_line(&StartReply { ok: true, id })
 }
 
@@ -253,6 +362,7 @@ fn kill(server: &Server, id: &str, forget: bool) -> Reply {
     let term = server.find(id).ok_or("no such terminal")?;
     term.lock().unwrap().kill();
     if forget {
+        term.lock().unwrap().forget_files();
         // The pump thread holds its own reference and finishes on its own.
         server.terminals.lock().unwrap().remove(id);
     }

@@ -29,8 +29,10 @@ from the in-memory tail, which is at most `KEEL_TAIL_MAX` (default 4 MiB).
 
 Anything the terminal printed is in the file, including a password or key
 that was printed. To remove a terminal's file, delete it; to not keep one,
-start the terminal with `--no-file`. The files are not removed when a
-terminal ends.
+start the terminal with `--no-file`, or end it with `kill --forget`, which
+deletes them. The files are not removed when a terminal ends: they stay for
+14 days after the end (`serve --retention-days N` or `KEEL_RETENTION_DAYS`
+changes that), and the owner deletes them then, at start and every hour.
 
 ## Starting and stopping
 

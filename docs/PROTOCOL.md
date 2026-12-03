@@ -71,11 +71,21 @@ Start a program in a new terminal.
   with. The owner runs with 077 for its own files and does not pass that on.
 - `id` is optional; without it the owner mints one (see "Ids and the
   instance id"). The reply always carries the id in use.
+- `history` names an old terminal (a valid id) whose `<old>.raw` seeds the
+  new one: the old frames become the start of the new terminal's kept
+  output and file, then the reset sequences (the ones that leave the
+  alternate screen, the mouse, bracketed paste and the rest) and the new
+  size. So a viewer replays the old output above a clean screen, and the new
+  terminal is not full-screen. The seed counts toward the caps like any
+  bytes. Once the new terminal is running, the old `.raw` and `.meta` are
+  deleted and the old terminal leaves the table if it was there (ended).
 - The program leads its own session with the terminal as its controlling
   terminal. A program that cannot be executed still starts and ends at once
   with exit 127.
 
-Errors: `"bad id"` (`id` or `history` is not a valid id, see "Ids and the
+Errors: `"no history for <old>"` (`<old>.raw` does not exist),
+`"history terminal <old> is still running"`, `"history is the new id"`,
+`"bad id"` (`id` or `history` is not a valid id, see "Ids and the
 instance id"), `"cwd must be absolute"`, `"bad size"` (`cols` or `rows` is
 0), `"id in use"` (the table already has `id`, alive or ended), `"no such
 directory"` (`cwd` is not a directory), `"empty command"`, `"cannot start:
@@ -252,7 +262,8 @@ once; `list` shows the terminal ended when the program has gone.
     {"ok":true}
 
 With `forget` the terminal also leaves the table at once, whether it was
-still running or had already ended. An ended terminal is not signalled
+still running or had already ended, and its `.raw` and `.meta` are deleted
+(see "Files"). An ended terminal is not signalled
 again: its pid may belong to another process by then.
 
 Errors: `"no such terminal"`.
@@ -322,7 +333,8 @@ in `<state-dir>/terminals/`, both mode 0600 (the directory is 0700):
 
 `list` reports `file` as the path of the `.raw`, or `null` for a terminal
 started with `"file":false`. The files are not removed when the program
-ends or when `kill` forgets it.
+ends. `kill` with `forget` deletes them, and `start` with `history` deletes
+the old terminal's; the rest go by "Retention".
 
 The file's cap is `KEEL_FILE_MAX` bytes (default 8388608, 8 MiB; read when
 each terminal starts; a value that is not a positive number gives the
@@ -333,6 +345,19 @@ tail with its size changes) to `<id>.raw.tmp` and renames it over `<id>.raw`.
 So the file holds between one tail and the cap plus one segment, and what
 the owner would replay now is always the end of it. If a write to the file
 fails, the owner logs it, stops writing that terminal's file and carries on.
+
+## Retention
+
+A sweep runs when the owner starts and every hour. It deletes the `.raw`
+and `.meta` of every terminal whose `.meta` says it ended more than the
+retention ago, and takes that terminal out of the table, so `list` no
+longer shows it. A terminal that is running is never swept. A `.raw` whose
+`.meta` is missing, or whose `.meta` has no end (an owner died with it) and
+that no running terminal owns, goes when its last change is older than the
+retention. The retention is 14 days: `serve --retention-days N` sets it,
+`KEEL_RETENTION_DAYS` overrides the flag, and `KEEL_RETENTION_SECS` (for
+tests) overrides both and makes the sweep run every half retention, at
+least every second.
 
 ## Caps
 

@@ -8,7 +8,7 @@
 
 use crate::history::{self, History, HistoryFile, Meta};
 use crate::modes::{Event, Scanner};
-use crate::protocol::{self, StartRequest, TerminalInfo};
+use crate::protocol::{self, Frame, StartRequest, TerminalInfo};
 use crate::pty::{self, Size};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::BTreeMap;
@@ -117,7 +117,7 @@ pub type Shared = Arc<Mutex<Terminal>>;
 /// Spawn `req.cmd` and start the pump thread that reads it.  Unless
 /// `req.file` is false, its file is made in `files_dir` first, so a start
 /// that cannot make it spawns nothing.
-pub fn start(id: String, req: &StartRequest, files_dir: &Path) -> io::Result<Shared> {
+pub fn start(id: String, req: &StartRequest, files_dir: &Path, seed: Option<&[Frame]>) -> io::Result<Shared> {
     let start_dir = PathBuf::from(&req.cwd);
     let size = Size { cols: req.cols, rows: req.rows };
     let started = SystemTime::now();
@@ -131,12 +131,23 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path) -> io::Result<Sha
         ended: None,
         exit: None,
     };
+    let seeded = seed.map(|frames| {
+        let mut h = History::new(size, cap);
+        h.seed(frames, size);
+        h
+    });
     let mut file = None;
     if req.file {
         let mut f = HistoryFile::create(files_dir, &id, &meta)?;
         // A file smaller than twice the tail would be rewritten on every chunk.
         f.cap = f.cap.max(2 * cap as u64);
-        if let Err(e) = f.append_frame(protocol::SIZE, &protocol::size_payload(size)) {
+        // A seeded file holds what the seeded tail holds; its first frame is
+        // the old terminal's size.
+        let written = match &seeded {
+            Some(h) => f.rewrite_from(h),
+            None => f.append_frame(protocol::SIZE, &protocol::size_payload(size)),
+        };
+        if let Err(e) = written {
             f.remove();
             return Err(e);
         }
@@ -174,7 +185,7 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path) -> io::Result<Sha
         next_viewer: 0,
         last_typist: None,
         wanted: BTreeMap::new(),
-        history: History::new(size, cap),
+        history: seeded.unwrap_or_else(|| History::new(size, cap)),
         scanner: Scanner::new(),
         viewer_queue_max: cap + VIEWER_QUEUE_MAX,
         held: Vec::new(),
@@ -532,6 +543,14 @@ impl Terminal {
         live.or_else(|| self.last_cwd.clone())
             .or_else(|| self.osc7_dir.as_deref().and_then(osc7_path))
             .unwrap_or_else(|| self.start_dir.clone())
+    }
+
+    /// Delete the terminal's files and stop writing them (the pump would
+    /// otherwise write `.meta` again when the program ends).
+    pub fn forget_files(&mut self) {
+        if let Some(f) = self.file.take() {
+            f.remove();
+        }
     }
 
     pub fn info(&self) -> TerminalInfo {
