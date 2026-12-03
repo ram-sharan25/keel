@@ -304,10 +304,11 @@ A replay has this shape:
 3. The kept output as `o` frames of at most 64 KiB, with an `s` frame at
    each point where the terminal's size changed, ending with the current
    size.
-4. When the alternate screen is on: one `o` with the sequences for every
-   mode in force now, alternate screen included. Modes a full-screen program
-   set after entering it are in no kept byte, so this is how a viewer gets
-   them.
+4. When the modes the replay's bytes leave a viewer in differ from the
+   modes in force now: one `o` with the sequences that change just the ones
+   that differ. Modes a full-screen program set after entering it are in no
+   kept byte, whether it is still in full-screen or has left it with them
+   still on, so this is how a viewer gets them.
 5. `r`.
 
 When nothing is kept, the replay is `s` with the current size, an `o` with

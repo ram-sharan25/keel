@@ -592,7 +592,7 @@ impl Terminal {
     }
 
     /// The replay of a parked tail: the file's frames, then, as
-    /// `History::replay_frames` does, the modes in full-screen.  A file that
+    /// `History::replay_frames` does, the modes the replay lacks.  A file that
     /// cannot be read replays as the size alone.
     fn replay_from_file(&self) -> Vec<Frame> {
         let size = Frame { kind: protocol::SIZE, payload: protocol::size_payload(self.size) };
@@ -604,10 +604,7 @@ impl Terminal {
             }
             _ => vec![size],
         };
-        let modes = self.scanner.modes();
-        if modes.alt_screen {
-            frames.push(Frame { kind: protocol::OUTPUT, payload: modes.to_bytes() });
-        }
+        history::finish_replay(&mut frames, self.scanner.modes());
         frames
     }
 

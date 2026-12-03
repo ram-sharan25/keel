@@ -37,36 +37,50 @@ pub struct Modes {
 impl Modes {
     /// The sequences that put a fresh terminal into this state.
     pub fn to_bytes(&self) -> Vec<u8> {
+        Modes::transition(&Modes::default(), self)
+    }
+
+    /// The sequences that take a terminal in state `from` to state `to`:
+    /// nothing for what they share.
+    pub fn transition(from: &Modes, to: &Modes) -> Vec<u8> {
         let mut out = Vec::new();
         let private = |out: &mut Vec<u8>, n: u16, set: bool| {
             out.extend_from_slice(format!("\x1b[?{n}{}", if set { 'h' } else { 'l' }).as_bytes());
         };
-        if self.cursor_keys_app {
-            private(&mut out, 1, true);
+        if from.cursor_keys_app != to.cursor_keys_app {
+            private(&mut out, 1, to.cursor_keys_app);
         }
-        if self.keypad_app {
-            out.extend_from_slice(b"\x1b=");
+        if from.keypad_app != to.keypad_app {
+            out.extend_from_slice(if to.keypad_app { b"\x1b=" } else { b"\x1b>" });
         }
-        if self.autowrap_off {
-            private(&mut out, 7, false);
+        if from.autowrap_off != to.autowrap_off {
+            private(&mut out, 7, !to.autowrap_off);
         }
-        if self.alt_screen {
-            private(&mut out, 1049, true);
+        if from.alt_screen != to.alt_screen {
+            private(&mut out, 1049, to.alt_screen);
         }
-        for &n in &self.mouse {
+        for &n in from.mouse.difference(&to.mouse) {
+            private(&mut out, n, false);
+        }
+        for &n in to.mouse.difference(&from.mouse) {
             private(&mut out, n, true);
         }
-        if self.focus_events {
-            private(&mut out, 1004, true);
+        if from.focus_events != to.focus_events {
+            private(&mut out, 1004, to.focus_events);
         }
-        if self.bracketed_paste {
-            private(&mut out, 2004, true);
+        if from.bracketed_paste != to.bracketed_paste {
+            private(&mut out, 2004, to.bracketed_paste);
         }
-        if self.cursor_hidden {
-            private(&mut out, 25, false);
+        if from.cursor_hidden != to.cursor_hidden {
+            private(&mut out, 25, !to.cursor_hidden);
         }
-        for flags in &self.kitty {
-            out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+        if from.kitty != to.kitty {
+            if !from.kitty.is_empty() {
+                out.extend_from_slice(format!("\x1b[<{}u", from.kitty.len()).as_bytes());
+            }
+            for flags in &to.kitty {
+                out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+            }
         }
         out
     }
@@ -497,6 +511,19 @@ mod tests {
         assert_eq!(ev.len(), 1);
         let want = Modes { alt_screen: true, bracketed_paste: true, ..Default::default() };
         assert_eq!(s.modes(), &want);
+    }
+
+    #[test]
+    fn transition_reaches_the_target() {
+        let a = Modes { alt_screen: true, mouse: BTreeSet::from([1000, 1006]), kitty: vec![1, 3], keypad_app: true, ..Default::default() };
+        let b = Modes { mouse: BTreeSet::from([1002, 1006]), kitty: vec![5], cursor_hidden: true, autowrap_off: true, ..Default::default() };
+        for (from, to) in [(&a, &b), (&b, &a), (&a, &a)] {
+            let mut s = Scanner::new();
+            events(&mut s, &from.to_bytes());
+            events(&mut s, &Modes::transition(from, to));
+            assert_eq!(s.modes(), to);
+        }
+        assert!(Modes::transition(&a, &a).is_empty());
     }
 
     #[test]

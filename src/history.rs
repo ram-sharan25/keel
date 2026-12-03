@@ -66,6 +66,22 @@ pub fn file_cap_from_env() -> u64 {
     }
 }
 
+/// End a replay with one `o` that takes the modes the replay leaves a
+/// viewer in, as the scanner reads its bytes, to `current`; nothing when
+/// they agree.  Modes set where nothing was kept (inside full-screen, which
+/// may since have ended) are in no replayed byte; this is how a viewer gets
+/// them.
+pub fn finish_replay(frames: &mut Vec<Frame>, current: &Modes) {
+    let mut scanner = crate::modes::Scanner::new();
+    for f in frames.iter().filter(|f| f.kind == protocol::OUTPUT) {
+        scanner.feed(&f.payload, |_, _, _| {});
+    }
+    let rest = Modes::transition(scanner.modes(), current);
+    if !rest.is_empty() {
+        frames.push(Frame { kind: protocol::OUTPUT, payload: rest });
+    }
+}
+
 /// `a` and `b` differ, if at all, only in flags that a sequence sets or
 /// clears outright and that do not change how output is drawn.
 fn draws_alike(a: &Modes, b: &Modes) -> bool {
@@ -194,24 +210,24 @@ impl History {
 
     /// The frames that bring a fresh viewer up to now: `s` with the size at
     /// the start of the tail, the modes in force there, the tail with an `s`
-    /// at each size change, and, in full-screen, the current modes (those
-    /// set after entering it are not in the tail).  The caller adds `r`.
+    /// at each size change, and the sequences that take the modes the replay
+    /// leaves to `current_modes` (see `finish_replay`).  The caller adds `r`.
     pub fn replay_frames(&self, current_size: Size, current_modes: &Modes) -> Vec<Frame> {
+        let mut frames = self.kept_frames(current_size);
+        finish_replay(&mut frames, current_modes);
+        frames
+    }
+
+    /// The replay without its last step: what the file holds.
+    fn kept_frames(&self, current_size: Size) -> Vec<Frame> {
         let size_frame = |s: Size| Frame { kind: protocol::SIZE, payload: protocol::size_payload(s) };
-        let output = |payload: Vec<u8>| Frame { kind: protocol::OUTPUT, payload };
-        let mut frames = Vec::new();
         if self.tail.is_empty() {
-            frames.push(size_frame(current_size));
-            let modes = current_modes.to_bytes();
-            if !modes.is_empty() {
-                frames.push(output(modes));
-            }
-            return frames;
+            return vec![size_frame(current_size)];
         }
-        frames.push(size_frame(self.sizes[0].1));
+        let mut frames = vec![size_frame(self.sizes[0].1)];
         let modes = self.modes_at_start.to_bytes();
         if !modes.is_empty() {
-            frames.push(output(modes));
+            frames.push(Frame { kind: protocol::OUTPUT, payload: modes });
         }
         let mut from = self.start;
         for &(off, size) in self.sizes.iter().skip(1) {
@@ -220,9 +236,6 @@ impl History {
             from = off;
         }
         self.push_tail(&mut frames, from, self.total);
-        if current_modes.alt_screen {
-            frames.push(output(current_modes.to_bytes()));
-        }
         frames
     }
 
@@ -337,7 +350,7 @@ impl HistoryFile {
         let _ = fs::remove_file(&tmp);
         let mut out = private_file().create_new(true).open(&tmp)?;
         let mut len = 0;
-        let frames = history.replay_frames(history.current_size(), &Modes::default());
+        let frames = history.kept_frames(history.current_size());
         let result = (|| {
             for f in &frames {
                 let bytes = protocol::encode(f.kind, &f.payload);
@@ -548,7 +561,7 @@ mod tests {
         h.note_modes(&more);
         assert_eq!(
             flat(&h.replay_frames(S80, &more)),
-            vec![s(S80), o(b"one\n\x1b[?1049h\x1b[?1049h\x1b[?2004h")]
+            vec![s(S80), o(b"one\n\x1b[?1049h\x1b[?2004h")]
         );
     }
 

@@ -98,9 +98,8 @@ fn fullscreen_keeps_only_the_entry_and_exit() {
                   sleep 1; printf '\\033[?1049l'; printf 'three\\n'; sleep 30";
     let id = owner.start_shell(None, script, SIZE);
     info_when(&owner, &id, Duration::from_secs(5), |t| t["fullscreen"] == true);
-    let alt = Modes { alt_screen: true, ..Default::default() }.to_bytes();
-    let mut want = b"one\r\ntwo\r\n\x1b[?1049h".to_vec();
-    want.extend(&alt);
+    // The kept ?1049h already leaves the viewer in full-screen.
+    let want = b"one\r\ntwo\r\n\x1b[?1049h".to_vec();
     let inside = output(&replay(&owner, &id));
     assert_eq!(String::from_utf8_lossy(&inside), String::from_utf8_lossy(&want));
     assert_eq!(owner.info(&id).unwrap()["fullscreen"], true);
@@ -283,4 +282,18 @@ fn reset_leaves_fullscreen() {
         "before\r\n\x1b[?1049h\x1bcafter reset 1\r\nafter reset 2\r\n"
     );
     assert_eq!(owner.info(&id).unwrap()["fullscreen"], false);
+}
+
+#[test]
+fn modes_left_on_after_fullscreen_are_replayed() {
+    let owner = common::start();
+    let script = "printf '\\033[?1049h'; sleep 0.1; printf '\\033[?2004h\\033[?1000h\\033[>1u'; sleep 0.1; \
+                  printf '\\033[?1049lafter\\n'; sleep 30";
+    let id = owner.start_shell(None, script, SIZE);
+    info_when(&owner, &id, Duration::from_secs(5), |t| t["fullscreen"] == false && t["kept_bytes"] != 0);
+    let frames = replay_when(&owner, &id, Duration::from_secs(5), |out| contains(out, b"after"));
+    let mut scanner = Scanner::new();
+    scanner.feed(&output(&frames), |_, _, _| {});
+    let want = Modes { bracketed_paste: true, mouse: BTreeSet::from([1000]), kitty: vec![1], ..Default::default() };
+    assert_eq!(scanner.modes(), &want);
 }
