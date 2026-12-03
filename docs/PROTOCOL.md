@@ -145,16 +145,16 @@ claiming more is detached and its connection closed.
 
     {"op":"attach","id":"t1"}
     {"ok":true,"id":"t1","alive":true,...}      the reply: list's facts plus ok
-    s [80,24]                                    the size now
-    o ...  o ...                                 the kept output, 64 KiB at most each
+    s [80,24]                                    the size where the kept output starts
+    o ...  s [100,30]  o ...                     the kept output, 64 KiB at most each
     r                                            replay done
     x 0                                          only if the program has already ended
     o ...  s [100,30]  t ...  x 0                live, from here on
 
 The reply line comes first and carries the same facts as a terminal in
-`list` (its `viewers` does not yet count this viewer). Then the replay: `s`
-with the current size, the kept output as `o` frames, `r`, and `x` with the
-exit status when the program has already ended. After `r` every frame is
+`list` (its `viewers` does not yet count this viewer). Then the replay (see
+"The full-screen rule" for its exact shape), `r`, and `x` with the exit
+status when the program has already ended. After `r` every frame is
 live: `o` as the program prints, `s` when the size changes (from any viewer
 or the `resize` verb), `t` when the title changes, and `x` once when the
 program ends. The owner does not close the connection after `x`; the viewer
@@ -178,8 +178,10 @@ Attaching to an id not in the table gets the error reply
 
 Each viewer has a queue of frames not yet written to its socket, replay
 included. A viewer that stops reading lets its queue grow; when a frame
-would take it past 16 MiB, the owner drops the viewer and closes its
-connection. A dropped viewer may still read what its socket already holds,
+would take it past 16 MiB plus the kept-output cap (see "Caps"), the owner
+drops the viewer and closes its connection. The cap is added so that a
+viewer attaching to a full tail has 16 MiB of room for live output while it
+reads the replay, whatever the cap is set to. A dropped viewer may still read what its socket already holds,
 then sees the end of stream. The program is never slowed by a viewer's
 reading, and a viewer's input never blocks the owner (see "write").
 
@@ -232,7 +234,63 @@ Errors: `"no such terminal"`.
 
 ## The full-screen rule
 
-Written in Task N.
+The owner keeps the output a late viewer needs to see the terminal as the
+program left it, but not the redraws of a full-screen program, which only
+matter until the next redraw. While the alternate screen is on (`?1049h`,
+`?1047h` or `?47h`), output is passed to viewers and not kept. The
+sequence that enters it and the one that leaves it are kept, each as its
+own piece, even when they arrive in the same read as screen bytes. So for a
+program that prints `one`, enters the alternate screen, draws, leaves it,
+and prints `three`, the kept output is
+
+    one\r\n ESC[?1049h ESC[?1049l three\r\n
+
+The owner notes, as the output passes, a fixed set of modes: application
+cursor keys (`?1`), keypad mode (`ESC =`), autowrap (`?7`), the alternate
+screen, the mouse modes (`?9`, `?1000`, `?1002`, `?1003`, `?1005`, `?1006`,
+`?1015`, `?1016`), focus events (`?1004`), bracketed paste (`?2004`), the
+cursor's visibility (`?25`) and the kitty keyboard stack (`CSI > n u`). It
+also notes the title (OSC 0 and 2; `list`'s `title` and the `t` frame) and
+the directory (OSC 7). `list`'s `fullscreen` says whether the alternate
+screen is on now.
+
+A replay has this shape:
+
+1. `s` with the size the terminal had where the kept output starts.
+2. When modes were set before the kept output starts (the cut, below,
+   dropped the bytes that set them): one `o` with the sequences that set
+   them.
+3. The kept output as `o` frames of at most 64 KiB, with an `s` frame at
+   each point where the terminal's size changed, ending with the current
+   size.
+4. When the alternate screen is on: one `o` with the sequences for every
+   mode in force now, alternate screen included. Modes a full-screen program
+   set after entering it are in no kept byte, so this is how a viewer gets
+   them.
+5. `r`.
+
+When nothing is kept, the replay is `s` with the current size, an `o` with
+the current modes when any are set, and `r`.
+
+A viewer that attaches while the alternate screen is on therefore gets the
+alternate screen with the right modes and no picture: the program draws
+again when it next redraws.
+
+## Caps
+
+The kept output is a tail of at most `KEEL_TAIL_MAX` bytes, an environment
+variable read by the owner when each terminal starts (default 4194304, that
+is 4 MiB; at most 256 MiB; a value that is not a positive number gives the
+default). When output takes the tail past the cap, the front is cut: the
+cut moves forward to just after the next newline when one lies within 4096
+bytes, so the tail usually starts at the start of a line. The sizes and
+modes before the cut are not lost: the size at the cut is the replay's
+first `s`, and the modes in force there are its first `o`. `list`'s
+`kept_bytes` is the tail's length now.
+
+The other limits, for reference: a frame's payload is at most 16 MiB, a
+request line at most 32 MiB, the input queue 16 MiB, and a viewer's queue
+16 MiB plus the tail cap (see "The queue limit").
 
 ## Ids and the instance id
 

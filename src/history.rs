@@ -1,0 +1,317 @@
+//! The output the owner keeps for a terminal: a tail capped at `cap` bytes,
+//! the sizes the terminal had along it, and the modes in force where it
+//! starts, so a viewer attaching late can be put in the state the program
+//! left the terminal in.  Offsets are absolute: bytes ever kept, counted
+//! from the terminal's start.
+
+use crate::modes::Modes;
+use crate::protocol::{self, Frame};
+use crate::pty::Size;
+use std::collections::VecDeque;
+
+/// The tail kept when `KEEL_TAIL_MAX` is not set.
+pub const DEFAULT_CAP: usize = 4 * 1024 * 1024;
+
+/// The largest tail `KEEL_TAIL_MAX` may ask for.
+pub const MAX_CAP: usize = 256 * 1024 * 1024;
+
+/// A cut moves forward to just after a newline when one lies this close.
+const LINE_SEEK: usize = 4096;
+
+/// The largest `o` frame of a replay.
+const CHUNK: usize = 64 * 1024;
+
+pub struct History {
+    /// A deque so a cut drops the front without moving the rest.
+    tail: VecDeque<u8>,
+    /// Each size and the offset it took effect at; the first is at `start`.
+    sizes: Vec<(u64, Size)>,
+    /// Each change of modes and the offset it took effect at, after `start`.
+    mode_events: Vec<(u64, Modes)>,
+    modes_at_start: Modes,
+    /// The absolute offset of `tail[0]`.
+    start: u64,
+    /// Bytes ever kept; always `start + tail.len()`.
+    total: u64,
+    cap: usize,
+}
+
+/// `KEEL_TAIL_MAX` in bytes; `DEFAULT_CAP` when unset, not a number or 0,
+/// and at most `MAX_CAP`.
+pub fn cap_from_env() -> usize {
+    match std::env::var("KEEL_TAIL_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) if n > 0 => n.min(MAX_CAP),
+        _ => DEFAULT_CAP,
+    }
+}
+
+impl History {
+    pub fn new(size: Size, cap: usize) -> History {
+        History {
+            tail: VecDeque::new(),
+            sizes: vec![(0, size)],
+            mode_events: Vec::new(),
+            modes_at_start: Modes::default(),
+            start: 0,
+            total: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Keep `bytes`, then cut the front so at most `cap` bytes stay.
+    pub fn append(&mut self, bytes: &[u8]) {
+        self.tail.extend(bytes);
+        self.total += bytes.len() as u64;
+        if self.tail.len() > self.cap {
+            self.cut(self.tail.len() - self.cap);
+        }
+    }
+
+    fn cut(&mut self, at: usize) {
+        let seek_end = (at + LINE_SEEK).min(self.tail.len());
+        let at = self.tail.range(at..seek_end).position(|&b| b == b'\n').map_or(at, |i| at + i + 1);
+        self.tail.drain(..at);
+        self.start += at as u64;
+        let start = self.start;
+        // The last size at or before the cut is the size at the new start.
+        let before = self.sizes.iter().take_while(|(off, _)| *off <= start).count();
+        if before > 0 {
+            self.sizes.drain(..before - 1);
+            self.sizes[0].0 = start;
+        }
+        // Each event is the whole state, so the last one before the cut wins.
+        let before = self.mode_events.iter().take_while(|(off, _)| *off <= start).count();
+        if let Some((_, modes)) = self.mode_events.drain(..before).next_back() {
+            self.modes_at_start = modes;
+        }
+    }
+
+    /// The terminal took `size` here.
+    pub fn note_size(&mut self, size: Size) {
+        let (off, last) = *self.sizes.last().expect("the size at start");
+        if last == size {
+            return;
+        }
+        if off != self.total {
+            self.sizes.push((self.total, size));
+            return;
+        }
+        // Nothing kept since the last change: only the newest counts, and
+        // none at all when it is back to the size before.
+        let n = self.sizes.len();
+        if n > 1 && self.sizes[n - 2].1 == size {
+            self.sizes.pop();
+        } else {
+            self.sizes[n - 1].1 = size;
+        }
+    }
+
+    /// The modes became `modes` here.
+    pub fn note_modes(&mut self, modes: &Modes) {
+        match self.mode_events.last_mut() {
+            // Inside full-screen nothing is kept, so a program toggling its
+            // cursor on every redraw must not grow this list.
+            Some((off, last)) if *off == self.total => *last = modes.clone(),
+            _ => self.mode_events.push((self.total, modes.clone())),
+        }
+    }
+
+    /// The frames that bring a fresh viewer up to now: `s` with the size at
+    /// the start of the tail, the modes in force there, the tail with an `s`
+    /// at each size change, and, in full-screen, the current modes (those
+    /// set after entering it are not in the tail).  The caller adds `r`.
+    pub fn replay_frames(&self, current_size: Size, current_modes: &Modes) -> Vec<Frame> {
+        let size_frame = |s: Size| Frame { kind: protocol::SIZE, payload: protocol::size_payload(s) };
+        let output = |payload: Vec<u8>| Frame { kind: protocol::OUTPUT, payload };
+        let mut frames = Vec::new();
+        if self.tail.is_empty() {
+            frames.push(size_frame(current_size));
+            let modes = current_modes.to_bytes();
+            if !modes.is_empty() {
+                frames.push(output(modes));
+            }
+            return frames;
+        }
+        frames.push(size_frame(self.sizes[0].1));
+        let modes = self.modes_at_start.to_bytes();
+        if !modes.is_empty() {
+            frames.push(output(modes));
+        }
+        let mut from = self.start;
+        for &(off, size) in self.sizes.iter().skip(1) {
+            self.push_tail(&mut frames, from, off);
+            frames.push(size_frame(size));
+            from = off;
+        }
+        self.push_tail(&mut frames, from, self.total);
+        if current_modes.alt_screen {
+            frames.push(output(current_modes.to_bytes()));
+        }
+        frames
+    }
+
+    /// `o` frames for the absolute range `from..to` of the tail.
+    fn push_tail(&self, frames: &mut Vec<Frame>, from: u64, to: u64) {
+        let (mut a, b) = ((from - self.start) as usize, (to - self.start) as usize);
+        while a < b {
+            let end = (a + CHUNK).min(b);
+            frames.push(Frame { kind: protocol::OUTPUT, payload: self.tail.range(a..end).copied().collect() });
+            a = end;
+        }
+    }
+
+    /// Bytes in the tail now.
+    pub fn kept_bytes(&self) -> u64 {
+        self.tail.len() as u64
+    }
+
+    pub fn modes_at_start(&self) -> &Modes {
+        &self.modes_at_start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S80: Size = Size { cols: 80, rows: 24 };
+    const S100: Size = Size { cols: 100, rows: 30 };
+
+    fn flat(frames: &[Frame]) -> Vec<(u8, Vec<u8>)> {
+        // Adjacent `o` frames joined, so the tests do not depend on chunking.
+        let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+        for f in frames {
+            match out.last_mut() {
+                Some((protocol::OUTPUT, p)) if f.kind == protocol::OUTPUT => p.extend(&f.payload),
+                _ => out.push((f.kind, f.payload.clone())),
+            }
+        }
+        out
+    }
+
+    fn s(size: Size) -> (u8, Vec<u8>) {
+        (protocol::SIZE, protocol::size_payload(size))
+    }
+
+    fn o(bytes: &[u8]) -> (u8, Vec<u8>) {
+        (protocol::OUTPUT, bytes.to_vec())
+    }
+
+    #[test]
+    fn empty_replays_the_current_size_and_modes() {
+        let h = History::new(S80, 100);
+        let modes = Modes { bracketed_paste: true, ..Default::default() };
+        assert_eq!(flat(&h.replay_frames(S100, &Modes::default())), vec![s(S100)]);
+        assert_eq!(flat(&h.replay_frames(S100, &modes)), vec![s(S100), o(b"\x1b[?2004h")]);
+    }
+
+    #[test]
+    fn sizes_split_the_tail() {
+        let mut h = History::new(S80, 100);
+        h.append(b"ab");
+        h.note_size(S100);
+        h.append(b"cd");
+        h.note_size(S80);
+        assert_eq!(
+            flat(&h.replay_frames(S80, &Modes::default())),
+            vec![s(S80), o(b"ab"), s(S100), o(b"cd"), s(S80)]
+        );
+    }
+
+    #[test]
+    fn sizes_with_nothing_between_collapse() {
+        let mut h = History::new(S80, 100);
+        h.append(b"ab");
+        h.note_size(S100);
+        h.note_size(Size { cols: 90, rows: 20 });
+        h.note_size(S80);
+        assert_eq!(h.sizes.len(), 1);
+        assert_eq!(flat(&h.replay_frames(S80, &Modes::default())), vec![s(S80), o(b"ab")]);
+    }
+
+    #[test]
+    fn cut_moves_to_a_line_start_and_keeps_the_size_there() {
+        let mut h = History::new(S80, 10);
+        h.append(b"aaaa");
+        h.note_size(S100);
+        h.append(b"bb\ncccccccc");
+        // 15 bytes, cap 10: the cut at 5 moves past the newline at 6.
+        assert_eq!(h.kept_bytes(), 8);
+        assert_eq!(h.start, 7);
+        assert_eq!(h.total, 15);
+        assert_eq!(flat(&h.replay_frames(S100, &Modes::default())), vec![s(S100), o(b"cccccccc")]);
+    }
+
+    #[test]
+    fn cut_without_a_near_newline_cuts_at_the_cap() {
+        let mut h = History::new(S80, 10);
+        h.append(&[b'x'; 25]);
+        assert_eq!(h.kept_bytes(), 10);
+        assert_eq!(h.start, 15);
+    }
+
+    #[test]
+    fn modes_before_the_cut_fold_into_the_start() {
+        let mut h = History::new(S80, 13);
+        let paste = Modes { bracketed_paste: true, ..Default::default() };
+        let both = Modes { bracketed_paste: true, focus_events: true, ..Default::default() };
+        h.append(b"\x1b[?2004h");
+        h.note_modes(&paste);
+        h.append(b"1234\n");
+        h.append(b"\x1b[?1004h");
+        h.note_modes(&both);
+        // 21 bytes, cap 13: the cut at 8 moves past the newline at 12, taking
+        // the ?2004h with it; its state is now the state at the start.
+        assert_eq!(h.modes_at_start(), &paste);
+        assert_eq!(h.mode_events.len(), 1);
+        h.append(b"5678\n");
+        assert_eq!(
+            flat(&h.replay_frames(S80, &both)),
+            vec![s(S80), o(b"\x1b[?2004h\x1b[?1004h5678\n")]
+        );
+        h.append(b"9\n");
+        assert_eq!(h.modes_at_start(), &both);
+        assert!(h.mode_events.is_empty());
+        assert_eq!(flat(&h.replay_frames(S80, &both)), vec![s(S80), o(b"\x1b[?1004h\x1b[?2004h9\n")]);
+    }
+
+    #[test]
+    fn mode_events_at_one_offset_collapse() {
+        let mut h = History::new(S80, 100);
+        let hidden = Modes { cursor_hidden: true, ..Default::default() };
+        h.append(b"x");
+        for _ in 0..1000 {
+            h.note_modes(&hidden);
+            h.note_modes(&Modes::default());
+        }
+        assert_eq!(h.mode_events.len(), 1);
+    }
+
+    #[test]
+    fn fullscreen_appends_the_current_modes() {
+        let mut h = History::new(S80, 100);
+        let alt = Modes { alt_screen: true, ..Default::default() };
+        let more = Modes { alt_screen: true, bracketed_paste: true, ..Default::default() };
+        h.append(b"one\n\x1b[?1049h");
+        h.note_modes(&alt);
+        h.note_modes(&more);
+        assert_eq!(
+            flat(&h.replay_frames(S80, &more)),
+            vec![s(S80), o(b"one\n\x1b[?1049h\x1b[?1049h\x1b[?2004h")]
+        );
+    }
+
+    #[test]
+    fn replay_chunks_are_at_most_64_kib() {
+        let mut h = History::new(S80, 1 << 20);
+        h.append(&vec![b'y'; 200_000]);
+        let frames = h.replay_frames(S80, &Modes::default());
+        assert!(frames.iter().all(|f| f.payload.len() <= CHUNK));
+        let total: usize = frames.iter().filter(|f| f.kind == protocol::OUTPUT).map(|f| f.payload.len()).sum();
+        assert_eq!(total, 200_000);
+    }
+}

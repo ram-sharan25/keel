@@ -5,3 +5,4 @@ pub mod client;
 pub mod terminal;
 pub mod server;
 pub mod modes;
+pub mod history;
