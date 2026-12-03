@@ -212,3 +212,45 @@ fn programs_get_the_umask_the_owner_started_with() {
         assert_eq!(mode, 0o700);
     }
 }
+
+#[test]
+fn start_refuses_an_id_that_is_not_a_safe_file_name() {
+    let owner = common::start();
+    let long = "a".repeat(129);
+    for bad in ["../../escape", "a b/c", "", ".hidden", "x/y", "é", long.as_str()] {
+        let err = owner
+            .client()
+            .call(&Request::Start(keel::protocol::StartRequest {
+                id: Some(bad.to_string()),
+                cmd: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                cwd: owner.dir().to_str().unwrap().to_string(),
+                env: common::shell_env(&[]),
+                cols: 80,
+                rows: 24,
+                file: true,
+                history: None,
+            }))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "bad id", "{bad:?}");
+    }
+    let err = owner
+        .client()
+        .call(&Request::Start(keel::protocol::StartRequest {
+            id: None,
+            cmd: vec!["/bin/sh".into()],
+            cwd: owner.dir().to_str().unwrap().to_string(),
+            env: common::shell_env(&[]),
+            cols: 80,
+            rows: 24,
+            file: true,
+            history: Some("../old".into()),
+        }))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "bad id");
+    let reply = owner.client().call(&Request::List).unwrap();
+    assert_eq!(reply["terminals"].as_array().unwrap().len(), 0, "{reply}");
+    let max = "b".repeat(128);
+    for good in ["12345-7", "a.b_c-D", max.as_str()] {
+        assert_eq!(owner.start_shell(Some(good), "sleep 30", SIZE), good);
+    }
+}

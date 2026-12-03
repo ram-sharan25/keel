@@ -164,7 +164,18 @@ fn dispatch(server: &Server, request: Request) -> Reply {
     }
 }
 
+/// An id names the terminal's files under the state directory, so it is a
+/// plain file name: 1 to 128 of `A-Z a-z 0-9 . _ -`, not starting with `.`.
+pub fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn start(server: &Server, req: StartRequest) -> Reply {
+    if [&req.id, &req.history].iter().any(|id| id.as_deref().is_some_and(|id| !valid_id(id))) {
+        return Err("bad id".into());
+    }
     if !Path::new(&req.cwd).is_dir() {
         return Err("no such directory".into());
     }

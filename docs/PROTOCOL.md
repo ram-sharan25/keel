@@ -70,7 +70,9 @@ Start a program in a new terminal.
   terminal. A program that cannot be executed still starts and ends at once
   with exit 127.
 
-Errors: `"id in use"` (the table already has `id`, alive or ended),
+Errors: `"bad id"` (`id` or `history` is not a valid id, see "Ids and the
+instance id"), `"id in use"` (the
+table already has `id`, alive or ended),
 `"no such directory"` (`cwd` is not a directory), `"empty command"`,
 `"cannot start: <reason>"`.
 
@@ -225,8 +227,11 @@ Written in Task N.
 
 ## Ids and the instance id
 
-A terminal's id is any string the client chose at `start`, or one the
-owner minted: `k<secs>-<n>`, where `<secs>` is when the owner started (Unix
+A terminal's id is one the client chose at `start`, or one the owner
+minted. A chosen id names the terminal's files in the state directory, so
+it must be a plain file name: 1 to 128 characters from `A-Z`, `a-z`, `0-9`,
+`.`, `_` and `-`, not starting with `.`; any other id gets `"bad id"`. A
+minted id is `k<secs>-<n>`, where `<secs>` is when the owner started (Unix
 seconds) and `<n>` counts up from 1. An owner never mints the same id twice,
 even after a terminal is forgotten, and skips a minted id a client already
 chose. Ids are only unique within one owner's table.
