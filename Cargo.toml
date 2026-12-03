@@ -1,0 +1,20 @@
+[package]
+name = "keel"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "keel"
+path = "src/main.rs"
+
+[dependencies]
+nix = { version = "0.32", features = ["term", "process", "poll", "signal", "fs"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
