@@ -89,8 +89,15 @@ impl History {
         self.cap
     }
 
-    /// Keep `bytes`, then cut the front so at most `cap` bytes stay.
+    /// Keep `bytes`, then cut the front so at most `cap` bytes stay.  The
+    /// buffer grows by doubling only up to the cap and two chunks, so a full
+    /// tail does not sit in a buffer twice its size.
     pub fn append(&mut self, bytes: &[u8]) {
+        let need = self.tail.len() + bytes.len();
+        if need > self.tail.capacity() {
+            let room = (self.tail.capacity() * 2).min(self.cap + 2 * CHUNK).max(need);
+            self.tail.reserve_exact(room - self.tail.len());
+        }
         self.tail.extend(bytes);
         self.total += bytes.len() as u64;
         if self.tail.len() > self.cap {
@@ -543,6 +550,17 @@ mod tests {
             flat(&h.replay_frames(S80, &more)),
             vec![s(S80), o(b"one\n\x1b[?1049h\x1b[?1049h\x1b[?2004h")]
         );
+    }
+
+    #[test]
+    fn the_tail_buffer_stays_near_the_cap() {
+        let cap = 4 * 1024 * 1024;
+        let mut h = History::new(S80, cap);
+        for _ in 0..200 {
+            h.append(&vec![b'z'; 64 * 1024 - 7]);
+        }
+        assert_eq!(h.kept_bytes() as usize, cap);
+        assert!(h.tail.capacity() <= cap + 2 * CHUNK, "capacity {}", h.tail.capacity());
     }
 
     #[test]
