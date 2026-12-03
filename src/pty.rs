@@ -12,7 +12,8 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -266,15 +267,40 @@ pub fn send_signal(pid: Pid, signal: Signal) -> io::Result<()> {
 
 /// SIGHUP to the group now, SIGKILL to the group after `KILL_GRACE` if any
 /// of it is still running then, the leader or not.  The group's number
-/// cannot have been reused while one of its members is alive.
-pub fn hangup_then_kill(pid: Pid) {
+/// cannot be reused while one of its members is alive: the system hands out
+/// no pid that is still a group's number.  So once `reaped` says the leader
+/// has been collected, a live process with its number is a newcomer whose
+/// group, if any, is not ours, and nothing is sent.
+pub fn hangup_then_kill(pid: Pid, reaped: Arc<AtomicBool>) {
     let _ = send_signal(pid, Signal::SIGHUP);
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().name("kill".into()).spawn(move || {
         std::thread::sleep(KILL_GRACE);
+        if reaped.load(Ordering::SeqCst) && nix::sys::signal::kill(pid, None).is_ok() {
+            return;
+        }
         if killpg(pid, None).is_ok() {
             let _ = send_signal(pid, Signal::SIGKILL);
         }
     });
+}
+
+/// Wait for `pid` to end without collecting it: until `reap`, its number
+/// stays taken, so a signal sent to it in between still reaches our
+/// program's group.
+pub fn wait_exited(pid: Pid) -> io::Result<()> {
+    loop {
+        // SAFETY: siginfo_t is plain old data; waitid writes one.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let res = unsafe {
+            libc::waitid(libc::P_PID, pid.as_raw() as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        match Errno::result(res) {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// The current directory of `pid`, from the kernel; `None` when it cannot
@@ -462,7 +488,7 @@ mod tests {
         // Let the shell install its trap before the hangup arrives.
         std::thread::sleep(Duration::from_millis(200));
         let start = Instant::now();
-        hangup_then_kill(child.pid);
+        hangup_then_kill(child.pid, Arc::new(AtomicBool::new(false)));
         assert_eq!(reap(child.pid).unwrap(), 137);
         assert!(start.elapsed() < Duration::from_secs(4));
     }
@@ -487,7 +513,7 @@ mod tests {
         let member = Pid::from_raw(String::from_utf8(line).unwrap().trim().parse().unwrap());
         // Let the subshell install its trap before the hangup arrives.
         std::thread::sleep(Duration::from_millis(300));
-        hangup_then_kill(child.pid);
+        hangup_then_kill(child.pid, Arc::new(AtomicBool::new(false)));
         // The leader ends at the hangup; the member ignores it.
         assert_eq!(reap(child.pid).unwrap(), 129);
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -495,6 +521,27 @@ mod tests {
             assert!(Instant::now() < deadline, "{member} still running after the grace period");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn the_late_kill_spares_a_reused_pid() {
+        // A process that has the number of a leader already reaped is not
+        // that leader's group: the delayed SIGKILL must leave it alone.
+        let dir = tempfile::tempdir().unwrap();
+        let other = spawn(
+            &argv(&["/bin/sh", "-c", "trap '' HUP; sleep 30"]),
+            dir.path(),
+            &env(&[("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        hangup_then_kill(other.pid, Arc::new(AtomicBool::new(true)));
+        std::thread::sleep(KILL_GRACE + Duration::from_millis(500));
+        let alive = try_reap(other.pid).unwrap().is_none();
+        let _ = send_signal(other.pid, Signal::SIGKILL);
+        let _ = reap(other.pid);
+        assert!(alive, "the delayed SIGKILL hit a process that was not the reaped leader");
     }
 
     #[test]

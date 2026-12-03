@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use nix::unistd::Pid;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -70,6 +70,9 @@ pub struct Terminal {
     pub cmd: Vec<String>,
     pub start_dir: PathBuf,
     pid: Pid,
+    /// Set, under the lock and together with `exit`, when the program has
+    /// been collected and its pid may belong to someone else.
+    reaped: Arc<AtomicBool>,
     /// The pty; `None` once the program has ended, so an ended terminal
     /// holds no descriptor.
     master: Option<OwnedFd>,
@@ -193,6 +196,7 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path, seed: Option<&[Fr
         cmd: req.cmd.clone(),
         start_dir,
         pid: child.pid,
+        reaped: Arc::new(AtomicBool::new(false)),
         master: Some(child.master),
         input,
         input_queued,
@@ -264,8 +268,12 @@ fn pump(term: Shared, mut reader: std::fs::File) {
     }
     drop(reader);
     let pid = term.lock().unwrap().pid;
-    let code = pty::reap(pid).unwrap_or(-1);
+    // Collected only under the lock, where `exit` is set with it, so a
+    // `kill` never signals a pid that has been freed.
+    let _ = pty::wait_exited(pid);
     let mut t = term.lock().unwrap();
+    let code = pty::reap(pid).unwrap_or(-1);
+    t.reaped.store(true, Ordering::SeqCst);
     let now = SystemTime::now();
     t.ended_at = Some(now);
     // The file's facts are final before `list` says the program has ended.
@@ -551,7 +559,7 @@ impl Terminal {
     /// ended program is not signalled: its pid may belong to someone else.
     pub fn kill(&mut self) {
         if !self.ended() {
-            pty::hangup_then_kill(self.pid);
+            pty::hangup_then_kill(self.pid, self.reaped.clone());
         }
     }
 

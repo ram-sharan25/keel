@@ -265,7 +265,11 @@ once; `list` shows the terminal ended when the program has gone.
 With `forget` the terminal also leaves the table at once, whether it was
 still running or had already ended, and its `.raw` and `.meta` are deleted
 (see "Files"). An ended terminal is not signalled
-again: its pid may belong to another process by then.
+again: its pid may belong to another process by then. For the same reason
+the late `SIGKILL` is skipped when, by then, the program has been collected
+and its pid belongs to a new process (the system never reuses a pid while
+a process group of that number still has members, so the old group is
+gone).
 
 Errors: `"no such terminal"`.
 
