@@ -37,6 +37,9 @@ pub const KILL_GRACE: Duration = Duration::from_secs(2);
 /// The search path `execvp` uses when the environment has no PATH.
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 
+/// One past the highest signal number the child resets to its default.
+const MAX_SIGNAL: libc::c_int = 65;
+
 /// Highest descriptor the child closes before exec, whatever the limit says.
 const MAX_CLOSE_FD: libc::c_int = 1 << 16;
 
@@ -122,6 +125,14 @@ pub fn spawn(
                 if fd != keep {
                     libc::close(fd);
                 }
+            }
+            // An ignored signal stays ignored across exec: Rust ignores
+            // SIGPIPE in the owner, and whoever started the owner may have
+            // ignored others (`nohup`, `&` in a script).  The program gets
+            // every disposition at its default; SIGKILL and SIGSTOP fail
+            // harmlessly, as do numbers past the last signal.
+            for sig in 1..MAX_SIGNAL {
+                libc::signal(sig, libc::SIG_DFL);
             }
             let empty: libc::sigset_t = std::mem::zeroed();
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
@@ -334,5 +345,24 @@ mod tests {
         hangup_then_kill(child.pid);
         assert_eq!(reap(child.pid).unwrap(), 137);
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn ignored_signals_are_default_in_the_child() {
+        // The test binary, like the owner, ignores SIGPIPE; ignore SIGQUIT
+        // too, as a parent started with `&` would.
+        let old = unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(
+            &argv(&["/usr/bin/perl", "-e", "print join(',', map { $SIG{$_} // 'DEFAULT' } qw(PIPE QUIT INT HUP)), qq(\\n)"]),
+            dir.path(),
+            &env(&[("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        unsafe { libc::signal(libc::SIGQUIT, old) };
+        let out = read_all(&child);
+        assert!(out.contains("DEFAULT,DEFAULT,DEFAULT,DEFAULT"), "{out:?}");
+        assert_eq!(reap(child.pid).unwrap(), 0);
     }
 }
