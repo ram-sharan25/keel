@@ -153,7 +153,15 @@ pub fn encode(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `None` at a clean EOF before a header; an error on a truncated frame.
+/// The largest payload `read_frame` accepts.
+pub const FRAME_MAX: usize = 16 * 1024 * 1024;
+
+/// The longest request line the owner reads, newline included: room for a
+/// `write` carrying a whole input queue in base64.
+pub const LINE_MAX: usize = 32 * 1024 * 1024;
+
+/// `None` at a clean EOF before a header; an error on a truncated frame or
+/// one whose header claims more than `FRAME_MAX`.
 pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
     let mut kind = [0u8; 1];
     loop {
@@ -166,7 +174,11 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
     }
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
-    let mut payload = vec![0u8; u32::from_be_bytes(len) as usize];
+    let len = u32::from_be_bytes(len) as usize;
+    if len > FRAME_MAX {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too long"));
+    }
+    let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
     Ok(Some(Frame { kind: kind[0], payload }))
 }
@@ -220,6 +232,13 @@ mod tests {
     fn frame_truncated_is_error() {
         let bytes = [b'o', 0, 0, 0, 10, b'a', b'b', b'c'];
         assert!(read_frame(&mut &bytes[..]).is_err());
+    }
+
+    #[test]
+    fn frame_too_long_is_error() {
+        let bytes = [b'i', 0x01, 0, 0, 1];
+        let err = read_frame(&mut &bytes[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

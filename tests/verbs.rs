@@ -254,3 +254,54 @@ fn start_refuses_an_id_that_is_not_a_safe_file_name() {
         assert_eq!(owner.start_shell(Some(good), "sleep 30", SIZE), good);
     }
 }
+
+/// Reads `stream` until the owner closes it; fails after `limit`.
+fn read_until_closed(stream: &mut UnixStream, limit: Duration) -> Vec<u8> {
+    use std::io::Read;
+    // macOS refuses the option on a socket the owner has already closed;
+    // the read below then ends at once.
+    let _ = stream.set_read_timeout(Some(limit));
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return got,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return got,
+            Err(e) => panic!("the owner kept the connection open: {e}"),
+        }
+    }
+}
+
+#[test]
+fn an_oversized_request_line_or_frame_closes_only_that_connection() {
+    let owner = common::start();
+    // A request line past the limit, with no newline in sight.
+    let mut stream = UnixStream::connect(&owner.paths.socket).unwrap();
+    let chunk = vec![b'a'; 1024 * 1024];
+    for _ in 0..33 {
+        if stream.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    let reply = read_until_closed(&mut stream, Duration::from_secs(2));
+    assert!(String::from_utf8_lossy(&reply).contains("request too long"), "{reply:?}");
+
+    // A viewer frame whose header claims 1 GiB.
+    let id = owner.start_shell(None, "sleep 30", SIZE);
+    let mut stream = UnixStream::connect(&owner.paths.socket).unwrap();
+    stream.write_all(format!("{{\"op\":\"attach\",\"id\":\"{id}\"}}\n").as_bytes()).unwrap();
+    stream.write_all(&[b'i', 0x40, 0, 0, 0]).unwrap();
+    stream.write_all(&[b'a'; 4096]).unwrap();
+    read_until_closed(&mut stream, Duration::from_secs(2));
+    assert_eq!(owner.info(&id).unwrap()["viewers"], 0);
+}
+
+#[test]
+fn a_connection_that_sends_nothing_is_closed() {
+    let owner = common::start();
+    let mut stream = UnixStream::connect(&owner.paths.socket).unwrap();
+    let start = Instant::now();
+    read_until_closed(&mut stream, Duration::from_secs(8));
+    assert!(start.elapsed() >= Duration::from_secs(4), "{:?}", start.elapsed());
+}

@@ -7,7 +7,7 @@ use crate::pty::Size;
 use crate::terminal::{self, Shared, VIEWER_CLOSED};
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How long a new connection has to send its request line.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Options {
     pub paths: Paths,
@@ -120,10 +123,19 @@ fn handle(server: Arc<Server>, stream: UnixStream) {
         Ok(s) => s,
         Err(_) => return,
     });
+    // A client that connects and sends nothing, or sends a line without end,
+    // must not hold a thread or memory for long.
+    let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let mut line = String::new();
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+    if reader.by_ref().take(protocol::LINE_MAX as u64).read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
+    if !line.ends_with('\n') && line.len() == protocol::LINE_MAX {
+        let _ = (&stream).write_all(protocol::error_line("request too long").as_bytes());
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    let _ = stream.set_read_timeout(None);
     let reply = match serde_json::from_str::<Request>(&line) {
         Ok(Request::Attach { id }) => return attach(&server, &id, stream, reader),
         Ok(request) => dispatch(&server, request),

@@ -8,6 +8,11 @@ Every verb except `attach` is answered with one line of JSON and the owner
 closes the connection. After `attach` the same connection turns into a binary
 frame stream (see "attach and frames").
 
+The request line must arrive within 5 seconds of connecting and be at most
+32 MiB long, newline included (room for a `write` that fills the whole
+input queue). A connection that sends nothing in time is closed; a longer
+line gets `"request too long"` and the connection closes.
+
 A whole session as bytes, `>` from the client and `<` from the owner, with
 `\n` for a newline and frames written as type, length and payload:
 
@@ -133,7 +138,8 @@ the payload:
 
 A reader sees a clean end of stream (no bytes where a header would start)
 as the connection closing; a header with fewer payload bytes than it claims
-is an error.
+is an error. A payload is at most 16 MiB: a viewer that sends a header
+claiming more is detached and its connection closed.
 
 ### The attach sequence
 
