@@ -287,8 +287,12 @@ screen, the mouse modes (`?9`, `?1000`, `?1002`, `?1003`, `?1005`, `?1006`,
 `?1015`, `?1016`), focus events (`?1004`), bracketed paste (`?2004`), the
 cursor's visibility (`?25`) and the kitty keyboard stack (`CSI > n u`). It
 also notes the title (OSC 0 and 2; `list`'s `title` and the `t` frame) and
-the directory (OSC 7). `list`'s `fullscreen` says whether the alternate
-screen is on now.
+the directory (OSC 7). A full reset (RIS, `ESC c`, which `reset` sends)
+sets every noted mode back to off, the alternate screen included, so output
+after it is kept again even when the program that entered full-screen never
+left it. A soft reset (DECSTR, `CSI ! p`) shows the cursor and puts the
+cursor keys and keypad back to normal. `list`'s `fullscreen` says whether
+the alternate screen is on now.
 
 A replay has this shape:
 

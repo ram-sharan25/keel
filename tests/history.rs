@@ -269,3 +269,18 @@ fn fullscreen_exit_split_across_reads_is_kept_whole() {
     let frames = replay_when(&owner, &id, Duration::from_secs(5), |out| contains(out, b"b\r\n"));
     assert_eq!(String::from_utf8_lossy(&output(&frames)), "a\r\n\x1b[?1049h\x1b[?1049lb\r\n");
 }
+
+#[test]
+fn reset_leaves_fullscreen() {
+    let owner = common::start();
+    // A full-screen program that never leaves it, then `reset`'s RIS.
+    let script = "printf 'before\\n\\033[?1049hjunk'; sleep 0.2; printf '\\033c'; \
+                  printf 'after reset 1\\nafter reset 2\\n'; sleep 30";
+    let id = owner.start_shell(None, script, SIZE);
+    let frames = replay_when(&owner, &id, Duration::from_secs(5), |out| contains(out, b"after reset 2"));
+    assert_eq!(
+        String::from_utf8_lossy(&output(&frames)),
+        "before\r\n\x1b[?1049h\x1bcafter reset 1\r\nafter reset 2\r\n"
+    );
+    assert_eq!(owner.info(&id).unwrap()["fullscreen"], false);
+}

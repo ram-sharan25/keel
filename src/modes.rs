@@ -1,6 +1,8 @@
 //! A byte scanner that notes, as output passes, the terminal modes a viewer
 //! must have set to show it: a fixed set of private modes, keypad mode, the
 //! kitty keyboard stack, and the title and directory a program announces.
+//! A full reset (RIS, `ESC c`) clears them all; a soft reset (DECSTR,
+//! `CSI ! p`) shows the cursor and puts the cursor keys and keypad back.
 //! It recognises escape sequences only far enough to stay in step with them;
 //! it keeps no screen, cells or cursor.
 
@@ -285,6 +287,12 @@ impl Scanner {
             b'P' | b'_' | b'^' | b'X' => State::Str,
             _ => State::Ground,
         };
+        if b == b'c' {
+            // RIS, as `reset` sends: everything back to how a fresh terminal
+            // starts, the alternate screen included.
+            let before = std::mem::take(&mut self.modes);
+            return (self.modes != before).then(|| Event::Mode(self.modes.clone()));
+        }
         if b != b'=' && b != b'>' {
             return None;
         }
@@ -311,6 +319,14 @@ impl Scanner {
     fn csi(&mut self, fin: u8) -> Option<Event> {
         if self.overflow {
             return None;
+        }
+        if self.pending == b"!" && fin == b'p' {
+            // DECSTR, a soft reset: only what every terminal agrees it resets.
+            let before = self.modes.clone();
+            self.modes.cursor_hidden = false;
+            self.modes.cursor_keys_app = false;
+            self.modes.keypad_app = false;
+            return (self.modes != before).then(|| Event::Mode(self.modes.clone()));
         }
         let (prefix, rest) = match self.pending.first() {
             Some(&p @ (b'<' | b'=' | b'>' | b'?')) => (p, &self.pending[1..]),
@@ -460,6 +476,27 @@ mod tests {
         let mut s = Scanner::new();
         events(&mut s, &modes.to_bytes());
         assert_eq!(s.modes(), &modes);
+    }
+
+    #[test]
+    fn ris_resets_every_mode() {
+        let mut s = Scanner::new();
+        events(&mut s, b"\x1b[?1049h\x1b[?1000h\x1b[?2004h\x1b[>1u\x1b=");
+        let ev = events(&mut s, b"x\x1bcy");
+        assert_eq!(ev, vec![(1, 3, Event::Mode(Modes::default()))]);
+        assert_eq!(s.modes(), &Modes::default());
+        // Nothing to reset: no event.
+        assert!(events(&mut s, b"\x1bc").is_empty());
+    }
+
+    #[test]
+    fn decstr_resets_the_soft_modes() {
+        let mut s = Scanner::new();
+        events(&mut s, b"\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[?1h\x1b=");
+        let ev = events(&mut s, b"\x1b[!p");
+        assert_eq!(ev.len(), 1);
+        let want = Modes { alt_screen: true, bracketed_paste: true, ..Default::default() };
+        assert_eq!(s.modes(), &want);
     }
 
     #[test]
