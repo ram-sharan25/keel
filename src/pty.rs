@@ -1,0 +1,338 @@
+//! A program in a pseudo-terminal: start it, resize it, signal its process
+//! group and collect its exit code.
+
+use nix::errno::Errno;
+use nix::pty::{forkpty, ForkptyResult, Winsize};
+use nix::sys::signal::{killpg, Signal};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::unistd::Pid;
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Size {
+    fn winsize(self) -> Winsize {
+        Winsize { ws_row: self.rows, ws_col: self.cols, ws_xpixel: 0, ws_ypixel: 0 }
+    }
+}
+
+pub struct Child {
+    pub pid: Pid,
+    pub master: OwnedFd,
+}
+
+/// How long `hangup_then_kill` waits after SIGHUP before SIGKILL.
+pub const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// The search path `execvp` uses when the environment has no PATH.
+const DEFAULT_PATH: &str = "/usr/bin:/bin";
+
+/// Highest descriptor the child closes before exec, whatever the limit says.
+const MAX_CLOSE_FD: libc::c_int = 1 << 16;
+
+fn cstring(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// The files `execvp` would try for `program`, looked up in `env`'s PATH
+/// rather than ours.  A name with a slash is used as it is.
+fn candidates(program: &str, env: &BTreeMap<String, String>) -> io::Result<Vec<CString>> {
+    if program.contains('/') {
+        return Ok(vec![cstring(program.as_bytes())?]);
+    }
+    let path = env.get("PATH").map(String::as_str).unwrap_or(DEFAULT_PATH);
+    path.split(':')
+        .map(|dir| {
+            let dir = if dir.is_empty() { "." } else { dir };
+            cstring(Path::new(dir).join(program).as_os_str().as_bytes())
+        })
+        .collect()
+}
+
+/// Start `cmd` in a new pseudo-terminal of `size`, in `cwd`, with exactly
+/// `env`.  The child leads its own session with the terminal as its
+/// controlling terminal.  When it cannot start, it exits with 127.
+pub fn spawn(
+    cmd: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    size: Size,
+) -> io::Result<Child> {
+    let program = cmd
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+    // Everything the child needs is built here: between fork and exec in a
+    // threaded process it may only make async-signal-safe calls, so no
+    // allocation.
+    let files = candidates(program, env)?;
+    let args = cmd.iter().map(|a| cstring(a.as_bytes())).collect::<io::Result<Vec<_>>>()?;
+    let envs = env
+        .iter()
+        .map(|(k, v)| cstring(format!("{k}={v}").as_bytes()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let dir = cstring(OsStr::as_bytes(cwd.as_os_str()))?;
+    let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let mut envp: Vec<*const libc::c_char> = envs.iter().map(|e| e.as_ptr()).collect();
+    envp.push(std::ptr::null());
+    let max_fd = match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
+        n if n > 0 => (n as libc::c_int).min(MAX_CLOSE_FD),
+        _ => MAX_CLOSE_FD,
+    };
+
+    // The child holds the write end until exec closes it, so the parent's
+    // read ends once the child leads its own process group and a signal to
+    // the group can reach it.
+    let (ready_r, ready_w) = nix::unistd::pipe()?;
+    set_cloexec(ready_r.as_fd())?;
+    set_cloexec(ready_w.as_fd())?;
+    let keep = ready_w.as_raw_fd();
+
+    // SAFETY: the child branch makes only async-signal-safe calls and ends
+    // in exec or _exit.
+    match unsafe { forkpty(&size.winsize(), None) }? {
+        ForkptyResult::Parent { child, master } => {
+            drop(ready_w);
+            set_cloexec(master.as_fd())?;
+            let mut ready = std::fs::File::from(ready_r);
+            let mut buf = [0u8; 1];
+            loop {
+                match io::Read::read(&mut ready, &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(Child { pid: child, master })
+        }
+        ForkptyResult::Child => unsafe {
+            // Descriptors of the owner (or of other terminals) stay out.
+            for fd in 3..max_fd {
+                if fd != keep {
+                    libc::close(fd);
+                }
+            }
+            let empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            if libc::chdir(dir.as_ptr()) != 0 {
+                libc::_exit(127);
+            }
+            for file in &files {
+                libc::execve(file.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            }
+            libc::_exit(127)
+        },
+    }
+}
+
+fn set_cloexec(fd: BorrowedFd) -> io::Result<()> {
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    Ok(())
+}
+
+pub fn set_size(master: BorrowedFd, size: Size) -> io::Result<()> {
+    let ws = size.winsize();
+    // SAFETY: TIOCSWINSZ reads one winsize from the pointer.
+    let res = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+    Errno::result(res)?;
+    Ok(())
+}
+
+/// Send `signal` to the process group `pid` leads.
+pub fn send_signal(pid: Pid, signal: Signal) -> io::Result<()> {
+    killpg(pid, signal)?;
+    Ok(())
+}
+
+/// Whether `pid` is our child and has not exited, without collecting it, so
+/// whoever reaps it still gets the exit code.
+fn is_running(pid: Pid) -> bool {
+    // SAFETY: waitid only writes the siginfo it is given.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let res = libc::waitid(
+            libc::P_PID,
+            pid.as_raw() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        res == 0 && info.si_pid == 0
+    }
+}
+
+/// SIGHUP to the group now, SIGKILL to the group after `KILL_GRACE` if the
+/// program is still running then.
+pub fn hangup_then_kill(pid: Pid) {
+    let _ = send_signal(pid, Signal::SIGHUP);
+    std::thread::spawn(move || {
+        std::thread::sleep(KILL_GRACE);
+        if is_running(pid) {
+            let _ = send_signal(pid, Signal::SIGKILL);
+        }
+    });
+}
+
+/// The shell's convention: the code of a normal exit, 128 + the signal for
+/// a program a signal ended, `None` while it has not ended.
+pub fn exit_code(status: WaitStatus) -> Option<i32> {
+    match status {
+        WaitStatus::Exited(_, code) => Some(code),
+        WaitStatus::Signaled(_, signal, _) => Some(128 + signal as i32),
+        _ => None,
+    }
+}
+
+/// The exit code if `pid` has ended, collecting it; `None` while it runs.
+pub fn try_reap(pid: Pid) -> io::Result<Option<i32>> {
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => return Ok(None),
+            Ok(status) => match exit_code(status) {
+                Some(code) => return Ok(Some(code)),
+                None => return Ok(None),
+            },
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Wait for `pid` to end and return its exit code.
+pub fn reap(pid: Pid) -> io::Result<i32> {
+    loop {
+        match waitpid(pid, None) {
+            Ok(status) => {
+                if let Some(code) = exit_code(status) {
+                    return Ok(code);
+                }
+            }
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::signal::Signal;
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Everything the child printed, up to the end of the terminal.  macOS
+    /// reports the end as a zero read, Linux as EIO.
+    fn read_all(child: &Child) -> String {
+        let mut file = std::fs::File::from(child.master.try_clone().unwrap());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    const SIZE: Size = Size { cols: 80, rows: 24 };
+
+    #[test]
+    fn spawn_runs_in_cwd_with_env_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(
+            &argv(&["/bin/sh", "-c", "stty size; echo hi; pwd; echo $KEEL_T"]),
+            dir.path(),
+            &env(&[("KEEL_T", "yes"), ("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        let out = read_all(&child);
+        let canon = dir.path().canonicalize().unwrap();
+        assert!(out.contains("24 80"), "{out:?}");
+        assert!(out.contains("hi"), "{out:?}");
+        assert!(out.contains(canon.to_str().unwrap()), "{out:?}");
+        assert!(out.contains("yes"), "{out:?}");
+        assert_eq!(reap(child.pid).unwrap(), 0);
+    }
+
+    #[test]
+    fn set_size_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(
+            &argv(&["/bin/sh", "-c", "sleep 0.3; stty size"]),
+            dir.path(),
+            &env(&[("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        set_size(child.master.as_fd(), Size { cols: 100, rows: 30 }).unwrap();
+        let out = read_all(&child);
+        assert!(out.contains("30 100"), "{out:?}");
+        reap(child.pid).unwrap();
+    }
+
+    #[test]
+    fn missing_program_exits_127() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(&argv(&["/nonexistent/keel-no-such"]), dir.path(), &env(&[]), SIZE).unwrap();
+        assert_eq!(reap(child.pid).unwrap(), 127);
+    }
+
+    #[test]
+    fn hup_ends_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(
+            &argv(&["/bin/sh", "-c", "sleep 60"]),
+            dir.path(),
+            &env(&[("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        let start = Instant::now();
+        send_signal(child.pid, Signal::SIGHUP).unwrap();
+        assert_eq!(reap(child.pid).unwrap(), 129);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn hangup_then_kill_ends_a_program_that_ignores_hup() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = spawn(
+            &argv(&["/bin/sh", "-c", "trap '' HUP; sleep 60"]),
+            dir.path(),
+            &env(&[("PATH", "/usr/bin:/bin")]),
+            SIZE,
+        )
+        .unwrap();
+        // Let the shell install its trap before the hangup arrives.
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        hangup_then_kill(child.pid);
+        assert_eq!(reap(child.pid).unwrap(), 137);
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+}
