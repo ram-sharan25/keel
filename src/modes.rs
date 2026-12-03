@@ -95,6 +95,14 @@ impl Modes {
         out
     }
 
+    /// What ends a seed: the reset, done where the old output left the
+    /// cursor (`CSI r` homes it and `?1049l` restores a saved one, so a new
+    /// shell's `CSI J` would erase the old lines), the attributes cleared
+    /// again (`ESC 8` restores them too), and a new line below the old output.
+    pub fn seed_end_bytes() -> Vec<u8> {
+        [b"\x1b7".to_vec(), Modes::reset_bytes(), b"\x1b8\x1b[0m\r\n".to_vec()].concat()
+    }
+
     /// Applies `CSI ? n h` (`set`) or `CSI ? n l`; false when `n` is not noted.
     fn set_private(&mut self, n: u16, set: bool) -> bool {
         match n {

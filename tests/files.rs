@@ -158,6 +158,11 @@ fn replay_bytes(owner: &common::Owner, id: &str) -> Vec<u8> {
     }
 }
 
+/// The reset a seed ends with, spelled out rather than taken from the code.
+fn reset_kept_cursor() -> Vec<u8> {
+    [b"\x1b7".to_vec(), keel::modes::Modes::reset_bytes(), b"\x1b8\x1b[0m\r\n".to_vec()].concat()
+}
+
 #[test]
 fn history_seeds_a_new_terminal_after_a_reset() {
     let owner = common::start();
@@ -174,7 +179,10 @@ fn history_seeds_a_new_terminal_after_a_reset() {
 
     start_with_history(&owner, "b", &a, "echo new line; sleep 30").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let want = [b"old line\r\n\x1b[?1049h".to_vec(), keel::modes::Modes::reset_bytes(), b"new line\r\n".to_vec()].concat();
+    // The reset keeps the cursor where the old output left it (`CSI r` and
+    // `?1049l` move it; a new shell's `CSI J` would then erase the old lines)
+    // and ends on a new line below them.
+    let want = [b"old line\r\n\x1b[?1049h".to_vec(), reset_kept_cursor(), b"new line\r\n".to_vec()].concat();
     let got = loop {
         let got = replay_bytes(&owner, "b");
         if got.ends_with(b"new line\r\n") || Instant::now() > deadline {

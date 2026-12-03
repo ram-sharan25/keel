@@ -145,7 +145,8 @@ impl History {
 
     /// Start from an old terminal's frames: `s` frames set the size, `o`
     /// frames are kept (the cap applies as to any bytes).  Then the reset
-    /// that leaves anything the old program left on, and the size the new
+    /// that leaves anything the old program left on (`seed_end_bytes`, which
+    /// keeps the old lines on screen), and the size the new
     /// terminal starts with.  The scanner does not see the old bytes, so the
     /// modes at the start stay empty.
     pub fn seed(&mut self, frames: &[Frame], size: Size) {
@@ -160,7 +161,7 @@ impl History {
                 _ => {}
             }
         }
-        self.append(&Modes::reset_bytes());
+        self.append(&Modes::seed_end_bytes());
         self.note_size(size);
     }
 
