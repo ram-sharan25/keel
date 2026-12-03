@@ -44,6 +44,11 @@ every terminal, so the owner comes back empty with a new instance id.
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.stillness.keel.plist   # start
     launchctl bootout gui/$(id -u)/dev.stillness.keel                                  # stop
 
+launchd gives the owner a soft limit of 256 open files; the owner raises
+its own limit when it starts (programs in its terminals keep the 256), and
+refuses a `start` with "too many open files" rather than failing later
+(PROTOCOL.md, "Open files").
+
 `scripts/test-owner.sh start|stop|kickstart|status [--launchd] [DIR]` runs a
 separate owner on its own socket and state directory for tests; it never
 touches `dev.stillness.keel`. `scripts/ac10-launchd.sh` checks that a

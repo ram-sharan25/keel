@@ -12,7 +12,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,6 +44,13 @@ const MAX_SIGNAL: libc::c_int = 65;
 /// Highest descriptor the child closes before exec, whatever the limit says.
 const MAX_CLOSE_FD: libc::c_int = 1 << 16;
 
+/// `OPEN_MAX` in macOS's `<sys/syslimits.h>`.
+const OPEN_MAX: u64 = 10240;
+
+/// The open-files soft limit a child gets before exec; `NO_LIMIT` keeps ours.
+static CHILD_NOFILE: AtomicU64 = AtomicU64::new(NO_LIMIT);
+const NO_LIMIT: u64 = u64::MAX;
+
 /// The file creation mask a child gets before exec; `NO_UMASK` keeps ours.
 static CHILD_UMASK: AtomicU32 = AtomicU32::new(NO_UMASK);
 const NO_UMASK: u32 = u32::MAX;
@@ -54,6 +61,71 @@ const NO_UMASK: u32 = u32::MAX;
 /// with.
 pub fn set_child_umask(mask: libc::mode_t) {
     CHILD_UMASK.store(mask as u32, Ordering::SeqCst);
+}
+
+/// Raise this process's open-files soft limit as far as the system lets
+/// it, and give every program started from now on the soft limit we had
+/// before.  Returns the limit now in force.
+pub fn raise_open_files() -> io::Result<u64> {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes one rlimit.
+    Errno::result(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) })?;
+    CHILD_NOFILE.store(lim.rlim_cur, Ordering::SeqCst);
+    // macOS refuses a soft limit past kern.maxfilesperproc even when the
+    // hard limit is higher, so try the hard limit, then that, then OPEN_MAX.
+    let mut per_proc: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated and the kernel writes at most `len` bytes.
+    let got = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            &mut per_proc as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut tries = vec![lim.rlim_max];
+    if got == 0 && per_proc > 0 {
+        tries.push(per_proc as u64);
+    }
+    tries.push(OPEN_MAX);
+    for want in tries {
+        let want = want.min(lim.rlim_max);
+        if want <= lim.rlim_cur {
+            break;
+        }
+        let raised = libc::rlimit { rlim_cur: want, rlim_max: lim.rlim_max };
+        // SAFETY: setrlimit reads one rlimit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            return Ok(want);
+        }
+    }
+    Ok(lim.rlim_cur)
+}
+
+/// How many descriptors this process has open, and its soft limit.
+pub fn open_files() -> io::Result<(u64, u64)> {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes one rlimit.
+    Errno::result(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) })?;
+    let pid = std::process::id() as libc::c_int;
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    // With no buffer the kernel answers the size of the descriptor table,
+    // which is at least the number open; a few spare in case it grows.
+    // SAFETY: a null buffer of size 0 asks only for the size.
+    let table = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if table <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf: Vec<libc::proc_fdinfo> = Vec::with_capacity(table as usize / entry + 16);
+    let size = (buf.capacity() * entry) as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into the buffer.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr() as *mut libc::c_void, size) };
+    if n <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((n as u64 / entry as u64, lim.rlim_cur))
 }
 
 fn cstring(bytes: &[u8]) -> io::Result<CString> {
@@ -102,6 +174,7 @@ pub fn spawn(
     let mut envp: Vec<*const libc::c_char> = envs.iter().map(|e| e.as_ptr()).collect();
     envp.push(std::ptr::null());
     let umask = CHILD_UMASK.load(Ordering::SeqCst);
+    let nofile = CHILD_NOFILE.load(Ordering::SeqCst);
     let max_fd = match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
         n if n > 0 => (n as libc::c_int).min(MAX_CLOSE_FD),
         _ => MAX_CLOSE_FD,
@@ -152,6 +225,13 @@ pub fn spawn(
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
             if umask != NO_UMASK {
                 libc::umask(umask as libc::mode_t);
+            }
+            if nofile != NO_LIMIT {
+                let mut lim: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                    lim.rlim_cur = nofile.min(lim.rlim_max);
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                }
             }
             if libc::chdir(dir.as_ptr()) != 0 {
                 libc::_exit(127);

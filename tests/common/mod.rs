@@ -32,7 +32,17 @@ pub fn start_with_umask(mask: libc::mode_t) -> Owner {
     start_full(&[], Some(mask))
 }
 
+/// An owner started with the open-files limit `soft`, and `hard` too when
+/// given (otherwise the hard limit is left as it is).
+pub fn start_with_nofile(soft: u64, hard: Option<u64>) -> Owner {
+    start_limited(&[], None, Some((soft, hard)))
+}
+
 fn start_full(env: &[(&str, &str)], umask: Option<libc::mode_t>) -> Owner {
+    start_limited(env, umask, None)
+}
+
+fn start_limited(env: &[(&str, &str)], umask: Option<libc::mode_t>, nofile: Option<(u64, Option<u64>)>) -> Owner {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths {
         socket: dir.path().join("keel.sock"),
@@ -60,6 +70,22 @@ fn start_full(env: &[(&str, &str)], umask: Option<libc::mode_t>) -> Owner {
         unsafe {
             cmd.pre_exec(move || {
                 libc::umask(mask);
+                Ok(())
+            });
+        }
+    }
+    if let Some((soft, hard)) = nofile {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: getrlimit and setrlimit are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim);
+                lim.rlim_max = hard.unwrap_or(lim.rlim_max);
+                lim.rlim_cur = soft.min(lim.rlim_max);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }

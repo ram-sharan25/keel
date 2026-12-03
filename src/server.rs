@@ -21,6 +21,39 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long a new connection has to send its request line.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Descriptors kept free for connections: a start or an attach that would
+/// leave fewer is refused, so `list` and `kill` still answer.
+const FD_RESERVE: u64 = 16;
+
+/// Descriptors a start holds for a moment (the pty, its two copies, the
+/// spawn's pipe, the file and the `.meta` being written).
+const FD_START: u64 = 8;
+
+/// Descriptors a viewer holds: its socket and two copies of it.
+const FD_ATTACH: u64 = 3;
+
+/// The refusal when fewer than `need` descriptors (plus the reserve) are
+/// free; `None` when there are enough or they cannot be counted.
+fn short_of_files(need: u64) -> Option<String> {
+    let (open, limit) = crate::pty::open_files().ok()?;
+    (open + need + FD_RESERVE > limit).then(|| too_many_files(open, limit))
+}
+
+fn too_many_files(open: u64, limit: u64) -> String {
+    format!("too many open files ({open} of {limit} in use)")
+}
+
+/// "too many open files" for EMFILE and ENFILE, else the error as it is.
+fn describe(e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => match crate::pty::open_files() {
+            Ok((open, limit)) => too_many_files(open, limit),
+            Err(_) => "too many open files".into(),
+        },
+        _ => e.to_string(),
+    }
+}
+
 /// `KEEL_RETENTION_SECS` (tests), else `KEEL_RETENTION_DAYS`, else the flag.
 fn retention(opts: &Options) -> Duration {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
@@ -138,6 +171,12 @@ pub fn serve(opts: Options) -> io::Result<()> {
     // SAFETY: umask only sets the process's file creation mask.
     let started_with = unsafe { libc::umask(0o077) };
     crate::pty::set_child_umask(started_with);
+    // launchd starts jobs with a soft limit of 256 open files, about 60
+    // terminals; programs get the limit the owner started with.
+    match crate::pty::raise_open_files() {
+        Ok(limit) => eprintln!("keel: open files limit {limit}"),
+        Err(e) => eprintln!("keel: cannot raise the open files limit: {e}"),
+    }
     make_private_dir(&opts.paths.state_dir)?;
     make_private_dir(&opts.paths.terminals_dir())?;
     let socket = opts.paths.socket.clone();
@@ -181,6 +220,8 @@ pub fn serve(opts: Options) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 eprintln!("keel: accept: {e}");
+                // Out of descriptors: wait for some to free rather than spin.
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
         };
@@ -205,7 +246,10 @@ fn make_private_dir(dir: &Path) -> io::Result<()> {
 fn handle(server: Arc<Server>, stream: UnixStream) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
-        Err(_) => return,
+        Err(e) => {
+            let _ = (&stream).write_all(protocol::error_line(&describe(&e)).as_bytes());
+            return;
+        }
     });
     // A client that connects and sends nothing, or sends a line without end,
     // must not hold a thread or memory for long.
@@ -318,8 +362,11 @@ fn start(server: &Server, req: StartRequest) -> Reply {
             return Err("history is the new id".into());
         }
     }
+    if let Some(msg) = short_of_files(FD_START) {
+        return Err(format!("cannot start: {msg}"));
+    }
     let term = terminal::start(id.clone(), &req, &server.opts.paths.terminals_dir(), seed.as_deref())
-        .map_err(|e| format!("cannot start: {e}"))?;
+        .map_err(|e| format!("cannot start: {}", describe(&e)))?;
     table.insert(id.clone(), term);
     // The old terminal's output now lives in the new one.
     if let Some(old) = &req.history {
@@ -387,6 +434,16 @@ fn attach(server: &Server, id: &str, stream: UnixStream, mut reader: BufReader<U
         let _ = (&stream).write_all(protocol::error_line("no such terminal").as_bytes());
         return;
     };
+    let refuse = |msg: &str| {
+        let _ = (&stream).write_all(protocol::error_line(msg).as_bytes());
+    };
+    if let Some(msg) = short_of_files(FD_ATTACH) {
+        return refuse(&msg);
+    }
+    let out = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => return refuse(&describe(&e)),
+    };
     let info = term.lock().unwrap().info();
     let mut reply = match serde_json::to_value(info) {
         Ok(v) => v,
@@ -396,10 +453,6 @@ fn attach(server: &Server, id: &str, stream: UnixStream, mut reader: BufReader<U
     if (&stream).write_all(format!("{reply}\n").as_bytes()).is_err() {
         return;
     }
-    let out = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
     let (tx, rx) = mpsc::channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let (viewer, fullscreen) = {

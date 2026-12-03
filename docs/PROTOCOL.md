@@ -89,7 +89,8 @@ Errors: `"no history for <old>"` (`<old>.raw` does not exist),
 instance id"), `"cwd must be absolute"`, `"bad size"` (`cols` or `rows` is
 0), `"id in use"` (the table already has `id`, alive or ended), `"no such
 directory"` (`cwd` is not a directory), `"empty command"`, `"cannot start:
-<reason>"`.
+<reason>"`, where the reason is `too many open files (<n> of <limit> in
+use)` when the owner is short of descriptors (see "Open files").
 
 ## list
 
@@ -378,6 +379,20 @@ first `s`, and the modes in force there are its first `o`. `list`'s
 The other limits, for reference: a frame's payload is at most 16 MiB, a
 request line at most 32 MiB, the input queue 16 MiB, and a viewer's queue
 16 MiB plus the tail cap (see "The queue limit").
+
+### Open files
+
+When it starts, the owner raises its own open-files soft limit as far as
+macOS allows (the hard limit, else `kern.maxfilesperproc`, else 10240);
+launchd starts jobs at 256, which held about 60 terminals. The programs it
+starts get back the soft limit the owner was started with. A running
+terminal holds four descriptors (the pty, a copy for reading, a copy for
+writing, its `.raw`), a viewer three; an ended terminal holds none. The
+owner keeps 16 free for connections: a `start` that would leave fewer is
+refused with `"cannot start: too many open files (<n> of <limit> in use)"`,
+and an `attach` with `"too many open files (<n> of <limit> in use)"`, so
+`list` and `kill` still answer. A connection the owner cannot serve for
+want of a descriptor gets the same error line rather than a silent close.
 
 ## Ids and the instance id
 

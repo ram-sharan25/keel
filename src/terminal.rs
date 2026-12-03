@@ -13,7 +13,8 @@ use crate::pty::{self, Size};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use nix::unistd::Pid;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -68,7 +69,10 @@ pub struct Terminal {
     pub id: String,
     pub cmd: Vec<String>,
     pub start_dir: PathBuf,
-    child: pty::Child,
+    pid: Pid,
+    /// The pty; `None` once the program has ended, so an ended terminal
+    /// holds no descriptor.
+    master: Option<OwnedFd>,
     /// Input for the feed thread, and how many bytes of it it has not
     /// written yet.
     input: Sender<Vec<u8>>,
@@ -162,19 +166,31 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path, seed: Option<&[Fr
             return Err(e);
         }
     };
-    let reader = std::fs::File::from(child.master.try_clone()?);
-    let writer = std::fs::File::from(child.master.try_clone()?);
+    // From here a failure must not leave the program running unwatched.
+    let undo = |e: io::Error| {
+        let _ = pty::send_signal(child.pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = pty::reap(child.pid);
+        if let Some(f) = &file {
+            f.remove();
+        }
+        e
+    };
+    let reader = child.master.try_clone().map_err(undo)?;
+    let writer = child.master.try_clone().map_err(undo)?;
     let (input, pending) = mpsc::channel();
     let input_queued = Arc::new(AtomicUsize::new(0));
     let fed = input_queued.clone();
+    let writer = std::fs::File::from(writer);
     std::thread::Builder::new()
         .name("feed".into())
-        .spawn(move || feed(writer, pending, fed))?;
+        .spawn(move || feed(writer, pending, fed))
+        .map_err(undo)?;
     let term = Arc::new(Mutex::new(Terminal {
         id,
         cmd: req.cmd.clone(),
         start_dir,
-        child,
+        pid: child.pid,
+        master: Some(child.master),
         input,
         input_queued,
         size,
@@ -198,9 +214,15 @@ pub fn start(id: String, req: &StartRequest, files_dir: &Path, seed: Option<&[Fr
         meta,
     }));
     let pumped = term.clone();
-    std::thread::Builder::new()
-        .name("pump".into())
-        .spawn(move || pump(pumped, reader))?;
+    let reader = std::fs::File::from(reader);
+    if let Err(e) = std::thread::Builder::new().name("pump".into()).spawn(move || pump(pumped, reader)) {
+        let mut t = term.lock().unwrap();
+        let _ = pty::send_signal(t.pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = pty::reap(t.pid);
+        t.forget_files();
+        t.let_go();
+        return Err(e);
+    }
     Ok(term)
 }
 
@@ -236,7 +258,8 @@ fn pump(term: Shared, mut reader: std::fs::File) {
             Err(_) => break,
         }
     }
-    let pid = term.lock().unwrap().child.pid;
+    drop(reader);
+    let pid = term.lock().unwrap().pid;
     let code = pty::reap(pid).unwrap_or(-1);
     let mut t = term.lock().unwrap();
     let now = SystemTime::now();
@@ -251,6 +274,7 @@ fn pump(term: Shared, mut reader: std::fs::File) {
         }
     }
     t.exit = Some(code);
+    t.let_go();
     t.broadcast(&protocol::encode(protocol::EXIT, code.to_string().as_bytes()));
 }
 
@@ -283,7 +307,8 @@ impl Terminal {
                 return;
             }
             let narrow = Size { cols: t.size.cols - 1, rows: t.size.rows };
-            if pty::set_size(std::os::fd::AsFd::as_fd(&t.child.master), narrow).is_err() {
+            let Some(master) = &t.master else { return };
+            if pty::set_size(master.as_fd(), narrow).is_err() {
                 return;
             }
             t.redraw_pending = Some(at);
@@ -391,7 +416,9 @@ impl Terminal {
     /// size viewers know never changed, so nobody is told.
     fn end_redraw(&mut self) {
         if self.redraw_pending.take().is_some() {
-            let _ = pty::set_size(std::os::fd::AsFd::as_fd(&self.child.master), self.size);
+            if let Some(master) = &self.master {
+                let _ = pty::set_size(master.as_fd(), self.size);
+            }
         }
     }
 
@@ -501,7 +528,8 @@ impl Terminal {
         if self.ended() || size == self.size {
             return Ok(());
         }
-        pty::set_size(std::os::fd::AsFd::as_fd(&self.child.master), size)?;
+        let Some(master) = &self.master else { return Ok(()) };
+        pty::set_size(master.as_fd(), size)?;
         self.redraw_pending = None;
         self.size = size;
         self.history.note_size(size);
@@ -519,7 +547,7 @@ impl Terminal {
     /// ended program is not signalled: its pid may belong to someone else.
     pub fn kill(&mut self) {
         if !self.ended() {
-            pty::hangup_then_kill(self.child.pid);
+            pty::hangup_then_kill(self.pid);
         }
     }
 
@@ -530,7 +558,7 @@ impl Terminal {
             return;
         }
         self.cwd_read = Some(Instant::now());
-        if let Some(dir) = pty::current_dir(self.child.pid) {
+        if let Some(dir) = pty::current_dir(self.pid) {
             self.last_cwd = Some(dir);
         }
     }
@@ -539,10 +567,22 @@ impl Terminal {
     /// last one read once it has ended), else the last OSC 7 path, else the
     /// directory it started in.
     pub fn cwd(&self) -> PathBuf {
-        let live = if self.ended() { None } else { pty::current_dir(self.child.pid) };
+        let live = if self.ended() { None } else { pty::current_dir(self.pid) };
         live.or_else(|| self.last_cwd.clone())
             .or_else(|| self.osc7_dir.as_deref().and_then(osc7_path))
             .unwrap_or_else(|| self.start_dir.clone())
+    }
+
+    /// Close what only a running program needs: the pty, the feed thread
+    /// (its sender goes, so it ends and closes its copy of the pty) and the
+    /// open `.raw`.
+    fn let_go(&mut self) {
+        self.redraw_pending = None;
+        self.master = None;
+        self.input = mpsc::channel().0;
+        if let Some(f) = &mut self.file {
+            f.close();
+        }
     }
 
     /// Delete the terminal's files and stop writing them (the pump would
@@ -562,7 +602,7 @@ impl Terminal {
             cmd: self.cmd.clone(),
             cwd: self.cwd().to_string_lossy().into_owned(),
             start_dir,
-            pid: self.child.pid.as_raw(),
+            pid: self.pid.as_raw(),
             cols: self.size.cols,
             rows: self.size.rows,
             viewers: self.viewers.len(),

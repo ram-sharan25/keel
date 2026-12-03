@@ -239,7 +239,8 @@ pub struct HistoryFile {
     pub len: u64,
     /// The file is rewritten from the tail when it grows past this.
     pub cap: u64,
-    file: File,
+    /// `None` once closed: the program has ended and nothing more is written.
+    file: Option<File>,
 }
 
 fn private_file() -> OpenOptions {
@@ -265,7 +266,7 @@ impl HistoryFile {
         let path = dir.join(format!("{id}.raw"));
         let meta_path = dir.join(format!("{id}.meta"));
         let file = private_file().append(true).create_new(true).open(&path)?;
-        let file = HistoryFile { path, meta_path, len: 0, cap: file_cap_from_env(), file };
+        let file = HistoryFile { path, meta_path, len: 0, cap: file_cap_from_env(), file: Some(file) };
         if let Err(e) = file.write_meta(meta) {
             file.remove();
             return Err(e);
@@ -288,8 +289,9 @@ impl HistoryFile {
     }
 
     pub fn append_frame(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("file closed"))?;
         let frame = protocol::encode(kind, payload);
-        self.file.write_all(&frame)?;
+        file.write_all(&frame)?;
         self.len += frame.len() as u64;
         Ok(())
     }
@@ -314,7 +316,7 @@ impl HistoryFile {
             let _ = fs::remove_file(&tmp);
             return result;
         }
-        self.file = private_file().append(true).open(&self.path)?;
+        self.file = Some(private_file().append(true).open(&self.path)?);
         self.len = len;
         Ok(())
     }
@@ -325,6 +327,11 @@ impl HistoryFile {
         let mut out = private_file().create_new(true).open(&tmp)?;
         out.write_all(&serde_json::to_vec(meta).map_err(io::Error::other)?)?;
         fs::rename(&tmp, &self.meta_path)
+    }
+
+    /// Let go of the open `.raw`; the files stay where they are.
+    pub fn close(&mut self) {
+        self.file = None;
     }
 
     /// Delete both files.
